@@ -1,0 +1,12 @@
+# Root-side half of the xlxd.ini editor: the admin bot (unprivileged)
+# creates the request file, this unit sees it and starts
+# xlx_admin_apply.service.
+[Unit]
+Description=Watch for xlx_admin_bot xlxd.ini change requests
+
+[Path]
+PathExists=/run/xlx_admin_bot/apply.request
+Unit=xlx_admin_apply.service
+
+[Install]
+WantedBy=multi-user.target

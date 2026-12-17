@@ -20,9 +20,12 @@ button on every submenu:
 📡 XLX300 admin · Main menu
 [ 📊 Status ]
 [ ⚙️ Service ] [ 📜 Logs ]
+[ 🛠 Configuration ]
 
-Service  → [ 📊 Status ] [ 🔄 Restart ]   [ ⬅️ Back ]
-Logs     → [ 10 lines ] [ 20 lines ] [ 50 lines ]   [ ⬅️ Back ]
+Service       → [ 📊 Status ] [ 🔄 Restart ]   [ ⬅️ Back ]
+Logs          → [ 10 lines ] [ 20 lines ] [ 50 lines ]   [ ⬅️ Back ]
+Configuration → [Reflector] [Network] [DPlus] [Ports] [YSF] [IMRS] [JSON] [Gain] [Files]
+                [ ↩️ Undo last change ]   [ ⬅️ Back ]
 Status / logs screens → [ 🔁 Refresh ] [ ⬅️ Back ]
 ```
 
@@ -34,12 +37,50 @@ The same actions can be typed as commands:
 | `/status` | State of `xlxd.service` (active, PID, uptime, automatic restarts), xlxd version, number of nodes and links |
 | `/logs [n]` | Last `n` lines of the xlxd journal (default 20, max 50) |
 | `/restart` | Restarts `xlxd.service` after a **Confirm restart** button |
+| `/config` | `xlxd.ini` settings, by section |
+| `/cancel` | Stop typing a value |
 | `/help` | List of commands |
 
 The restart message says how many nodes and links will be disconnected. The button is
 valid for 60 s, only once, and only for the admin who asked. After the restart the bot
 reports the old and new PID and the `Starting xlxd` line of the log; if xlxd does not
 come back, it sends the log lines written since the request.
+
+## Editing xlxd.ini
+
+**Configuration** follows the sections of `/xlxd/xlxd.ini`. A section lists its keys with
+the value xlxd uses (`(default)` when the key is not in the file and xlxd falls back to
+`main.h`); ✏️ keys can be changed, 🔒 keys are read-only from Telegram. A key shows its
+description, value, default, valid range and whether it applies **live** or **needs a
+restart**:
+
+- on/off keys get `1` / `0` buttons, module keys get `A`…`Z` buttons, the others ask
+  you to type the value as a message (`/cancel` stops);
+- **Back to default** comments the line out, so xlxd uses its built-in default
+  (not offered for `CALLSIGN`, which xlxd needs to start);
+- every change shows the old and new value and the changed lines, and waits for
+  **Confirm**;
+- after a live change the bot watches the journal and tells you when xlxd re-read the
+  file (it checks every 3 minutes), including any line xlxd ignored; after a change that
+  needs a restart it offers **Restart now**;
+- **Undo last change** restores the backup made before the newest change, after showing
+  what it will change. Repeating it walks further back.
+
+| Section | Editable | Read-only |
+| --- | --- | --- |
+| `[Reflector]` | `CALLSIGN` (restart), `TRANSCODER_HOST` (live) | `LISTEN_IP` |
+| `[Network]` | `DSCP_MARKING_ENABLE`, `DSCP_VALUE` (live) | |
+| `[DPlus]` | `PEER_LOGIN_CALLSIGN` (restart) | |
+| `[Ports]` | | all ports |
+| `[YSF]` | `AUTOLINK_ENABLE`, `AUTOLINK_MODULE`, `DEFAULT_NODE_TX_FREQ`, `DEFAULT_NODE_RX_FREQ` (live) | |
+| `[IMRS]` | `AUTOLINK_MODULE` (live) | |
+| `[JSON]` | | `ENABLE`, `BIND_IP`, `APIKEY` (never shown, only "set" / "not set") |
+| `[Gain]` | the four gains (live) | |
+| `[Files]` | | all paths |
+
+The key table, validation rules and live/restart flags follow `src/cconfig.cpp` of
+xlxd 2.7.2 and live in `xlx_ini.py`. The defaults shown are the upstream `main.h` ones; a
+binary built with a changed `main.h` uses its own.
 
 ## Security model
 
@@ -54,6 +95,16 @@ come back, it sends the log lines written since the request.
   `xlx_admin_restart.service`, which deletes it and runs
   `systemctl restart xlxd.service`. The command is fixed in the unit and the content of
   the file is never read, so the bot cannot ask root for anything else.
+- **xlxd.ini without root**: the bot only asks for an operation (`set`, `default`,
+  `undo`) in `/run/xlx_admin_bot/apply.request`. The root unit `xlx_admin_apply.path`
+  starts `xlx_admin_apply.service`, which runs `xlx_admin_apply.py`. The helper takes no
+  file content from the bot: it recomputes the new file itself, enforces the list of
+  editable keys and the validation, refuses the change if the file changed since the
+  preview (sha256), makes a dated backup, writes a temporary file and renames it over
+  `xlxd.ini` (owner and mode kept), and makes sure the mtime changes so xlxd reloads it.
+  The result goes to `/run/xlx_admin_apply/result.json`, a folder only root can write.
+- **Backups**: `/var/backups/xlx_admin_bot/xlxd.ini.YYYYMMDD-HHMMSS`, mode 640,
+  root:xlxadmin (they contain the APIKEY). The newest 20 are kept.
 - **No surprise actions**: commands sent while the bot was stopped (older than 60 s at
   start-up) are dropped, and confirmation buttons stop working when the bot restarts.
 - **Audit**: every action (who, what, when, result) is appended to
@@ -127,27 +178,53 @@ cp /opt/xlx_admin_bot/systemd/xlx_admin_bot.logrotate /etc/logrotate.d/xlx_admin
 ### 3. Try it without Telegram
 
 `--dry-run` reads commands from the keyboard as the first admin id and prints the
-answers, with the buttons numbered: type a number to press a button. `/status` and `/logs` are real; the restart is only simulated. This runs it as
+answers, with the buttons numbered: type a number to press a button. `/status`, `/logs` and the Configuration screens are real; the restart and the
+xlxd.ini changes are only simulated (the preview shows what would be written). This runs it as
 `xlxadmin` with the same groups as the service, so permission problems show up here:
 
 ```bash
 systemd-run --pty --quiet --uid=xlxadmin -p SupplementaryGroups=systemd-journal -p EnvironmentFile=/etc/xlx_admin_bot.env /usr/bin/python3 /opt/xlx_admin_bot/xlx_admin_bot.py --dry-run
 ```
 
-Type `/menu` and then the numbers of the buttons, or `/status`, `/logs 5`, `/restart`.
+Type `/menu` and then the numbers of the buttons, or `/status`, `/logs 5`, `/restart`,
+`/config`. When the bot asks for a value, type it.
 Ctrl-D quits.
 
-### 4. Services
+### 4. xlxd.ini access and backups
+
+The bot reads `xlxd.ini` through the group `xlxadmin`; nobody else needs to read it
+(it holds the JSON APIKEY). `xlxd.service` runs as root, which reads the file whatever its
+mode. First check that nothing else on the server reads it as another user:
+
+```bash
+grep -rlsF xlxd.ini /etc/systemd/system /etc/cron.d /usr/local/bin /usr/local/sbin /opt /var/www
+ps -eo user,cmd | grep -i xlx
+```
+
+Then:
+
+```bash
+chgrp xlxadmin /xlxd/xlxd.ini
+chmod 640 /xlxd/xlxd.ini
+install -d -m 750 -o root -g xlxadmin /var/backups/xlx_admin_bot
+```
+
+Keep `/opt/xlx_admin_bot` owned by root and not writable by `xlxadmin`: the root helper
+runs code from it.
+
+### 5. Services
 
 ```bash
 cp /opt/xlx_admin_bot/xlx_admin_bot.service /etc/systemd/system/
 cp /opt/xlx_admin_bot/systemd/xlx_admin_restart.path /opt/xlx_admin_bot/systemd/xlx_admin_restart.service /etc/systemd/system/
+cp /opt/xlx_admin_bot/systemd/xlx_admin_apply.path /opt/xlx_admin_bot/systemd/xlx_admin_apply.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now xlx_admin_restart.path xlx_admin_bot
+systemctl enable --now xlx_admin_restart.path xlx_admin_apply.path xlx_admin_bot
 journalctl -u xlx_admin_bot -f
 ```
 
-`xlx_admin_restart.service` is not enabled: the path unit starts it.
+`xlx_admin_restart.service` and `xlx_admin_apply.service` are not enabled: the path units
+start them.
 
 ## Updating
 
@@ -159,6 +236,15 @@ systemctl restart xlx_admin_bot
 
 If a unit file changed in the update, copy it again and run `systemctl daemon-reload`
 before the restart. New settings are documented in `xlx_admin_bot.env.example`.
+
+**From 0.2 to 0.3 (xlxd.ini editor)**: run step 4, then copy and enable the new path unit:
+
+```bash
+cp /opt/xlx_admin_bot/systemd/xlx_admin_apply.path /opt/xlx_admin_bot/systemd/xlx_admin_apply.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now xlx_admin_apply.path
+systemctl restart xlx_admin_bot
+```
 
 ## Configuration
 
@@ -180,6 +266,13 @@ All settings are environment variables in `/etc/xlx_admin_bot.env`.
 | `ADMIN_RESTART_WAIT_SECONDS` | `45` | How long to wait for xlxd to come back |
 | `ADMIN_LOGS_DEFAULT` | `20` | Lines shown by `/logs` |
 | `ADMIN_LOGS_MAX` | `50` | Maximum for `/logs n` |
+| `XLX_INI_PATH` | `/xlxd/xlxd.ini` | File the bot reads (the helper always writes `/xlxd/xlxd.ini`) |
+| `ADMIN_APPLY_REQUEST` | `/run/xlx_admin_bot/apply.request` | Must match `xlx_admin_apply.path` |
+| `ADMIN_APPLY_RESULT` | `/run/xlx_admin_apply/result.json` | Written by the helper |
+| `ADMIN_BACKUP_DIR` | `/var/backups/xlx_admin_bot` | Backups (read for Undo) |
+| `ADMIN_APPLY_WAIT_SECONDS` | `20` | How long to wait for the helper |
+| `ADMIN_RELOAD_WATCH_SECONDS` | `240` | How long to wait for xlxd to re-read the file |
+| `ADMIN_INPUT_SECONDS` | `120` | How long the bot waits for a typed value |
 
 `XLX_SERVICE` only changes what the bot reads: the restart unit always restarts
 `xlxd.service`. Edit `systemd/xlx_admin_restart.service` if your unit has another name.
@@ -193,7 +286,10 @@ All settings are environment variables in `/etc/xlx_admin_bot.env`.
 ```
 
 Actions: `status`, `logs`, `restart_requested`, `restart_confirmed`, `restart_cancelled`,
-`restart_expired`, `restart_result` (`ok`, `not_running`, `no_restart` or `failed`).
+`restart_expired`, `restart_result` (`ok`, `not_running`, `no_restart` or `failed`),
+`config_requested`, `config_confirmed`, `config_cancelled`, `config_expired`,
+`config_result` (`ok`, `refused`, `no_answer` or `failed`). A config line names the key,
+the old and new value and the backup file.
 
 ## Troubleshooting
 
@@ -206,6 +302,13 @@ Actions: `status`, `logs`, `restart_requested`, `restart_confirmed`, `restart_ca
   `journalctl -u xlx_admin_restart.service`.
 - **"Another instance is polling with this token"**: two processes use the same token,
   for example a forgotten dry-run or the monitor's token pasted by mistake.
+- **"Cannot read /xlxd/xlxd.ini (permission denied)"**: step 4 (group `xlxadmin`,
+  mode 640).
+- **"No answer from the helper"**: `systemctl status xlx_admin_apply.path` must be active;
+  see `journalctl -u xlx_admin_apply.service`.
+- **"xlxd.ini changed on the server after the preview"**: someone edited the file between
+  the preview and **Confirm**; open the key again.
+- **"No change made by the bot to undo"**: Undo only restores backups made by the bot.
 - **`URLError` warnings**: the server could not reach `api.telegram.org`; the bot keeps
   retrying. The error text is not logged on purpose, because the request URL contains
   the token.
@@ -215,12 +318,14 @@ Actions: `status`, `logs`, `restart_requested`, `restart_confirmed`, `restart_ca
 Menus are declared in `MENUS` in `xlx_admin_bot.py`: each entry has a title, a parent
 (for the Back button) and rows of `(label, data)` buttons. `m:<menu>` opens a submenu and
 `a:<action>:<arg>:<menu to go back to>` runs an action, handled in
-`AdminBot.run_action()`. Button data is limited by Telegram to 64 bytes.
+`AdminBot.run_action()`. The Configuration screens are built from `xlx_ini.KEYS`
+(`c:` buttons, see the comment above `MENUS`). Button data is limited by Telegram to
+64 bytes.
 
 ## Roadmap
 
-- Phase 2: edit `xlxd.ini` (allowed keys only, APIKEY masked), whitelist, blacklist,
-  interlink and terminal files, with backup, validation, atomic write and undo.
+- Phase 3: edit the whitelist, blacklist, interlink and terminal files in `/xlxd`, with
+  the same backup, validation, atomic write and undo.
 
 ## License
 

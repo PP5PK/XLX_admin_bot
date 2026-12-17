@@ -2,11 +2,13 @@
 """
 xlx_admin_bot.py - Telegram admin bot for an XLXd 2.7.2+ reflector.
 
-Phase 1 commands (private chat only, authorised Telegram ids only):
+Commands (private chat only, authorised Telegram ids only):
   /menu          button menu (inline keyboard) with submenus per category
   /status        state of xlxd.service, version, stations and links
   /logs [n]      last n lines of the xlxd journal (default 20, max 50)
   /restart       restart xlxd.service after a "Confirm" button
+  /config        xlxd.ini by section; editable keys can be changed
+  /cancel        stop typing a value
 
 The menu is one message that is edited in place as the admin moves through
 it, like @BotFather's menus. Menus are declared in MENUS; a new category is
@@ -16,6 +18,9 @@ The bot runs as an unprivileged user. It never calls systemctl restart
 itself: it drops a request file that a root-owned systemd path unit
 (systemd/xlx_admin_restart.path) watches. That unit can only restart
 xlxd.service, the command is fixed in systemd/xlx_admin_restart.service.
+xlxd.ini is written the same way: the bot asks for an operation (set,
+default, undo) and the root helper xlx_admin_apply.py recomputes, validates,
+backs up and writes the file (see xlx_ini.py for the key table).
 
 Every action is written to an audit log (who, what, when) and, optionally,
 posted to a Telegram chat or forum topic.
@@ -30,6 +35,7 @@ written).
 """
 
 import argparse
+import difflib
 import html
 import json
 import logging
@@ -46,7 +52,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional
 
-VERSION = "0.2.0"
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import xlx_ini  # noqa: E402
+
+VERSION = "0.3.0"
 
 log = logging.getLogger("xlx_admin_bot")
 
@@ -118,6 +127,13 @@ class Config:
     restart_wait: float
     logs_default: int
     logs_max: int
+    ini_path: str
+    apply_request: str
+    apply_result: str
+    backup_dir: str
+    apply_wait: float
+    reload_watch: float
+    input_timeout: float
     dry_run: bool
 
     @staticmethod
@@ -158,6 +174,16 @@ class Config:
             restart_wait=float(get("ADMIN_RESTART_WAIT_SECONDS", "45")),
             logs_default=int(get("ADMIN_LOGS_DEFAULT", "20")),
             logs_max=int(get("ADMIN_LOGS_MAX", "50")),
+            # Read-only here; the root helper always writes /xlxd/xlxd.ini
+            ini_path=get("XLX_INI_PATH", xlx_ini.INI_PATH),
+            apply_request=get("ADMIN_APPLY_REQUEST",
+                              "/run/xlx_admin_bot/apply.request"),
+            apply_result=get("ADMIN_APPLY_RESULT",
+                             "/run/xlx_admin_apply/result.json"),
+            backup_dir=get("ADMIN_BACKUP_DIR", "/var/backups/xlx_admin_bot"),
+            apply_wait=float(get("ADMIN_APPLY_WAIT_SECONDS", "20")),
+            reload_watch=float(get("ADMIN_RELOAD_WATCH_SECONDS", "240")),
+            input_timeout=float(get("ADMIN_INPUT_SECONDS", "120")),
             dry_run=dry_run,
         )
         if not UNIT_RE.fullmatch(cfg.service):
@@ -405,10 +431,16 @@ class ConsoleTelegram:
 # --------------------------------------------------------------------------
 
 # Button data (Telegram limit: 64 bytes):
-#   m:<menu>                       open a menu
-#   a:<action>:<arg>:<back menu>   run an action ("-" = no argument)
-#   rs:<nonce> / cx:<nonce>        confirm / cancel a pending restart
-# A "Back" button to the parent is added to every menu automatically.
+#   m:<menu>                         open a static menu (MENUS)
+#   a:<action>:<arg>:<back menu>     run an action ("-" = no argument)
+#   c:s:<Section>                    xlxd.ini section
+#   c:k:<Section>:<KEY>              xlxd.ini key
+#   c:v:<Section>:<KEY>:<value>      preview "set" with a value from a button
+#   c:i:<Section>:<KEY>              ask for a typed value
+#   c:d:<Section>:<KEY>              preview "back to default"
+#   c:u                              preview "undo the last change"
+#   y:<nonce> / n:<nonce>            confirm / cancel a pending action
+# A "Back" button to the parent is added to every static menu.
 MENUS: Dict[str, dict] = {
     "main": {
         "title": "Main menu",
@@ -417,6 +449,7 @@ MENUS: Dict[str, dict] = {
             [("\U0001F4CA Status", "a:status:-:main")],
             [("\u2699\ufe0f Service", "m:service"),
              ("\U0001F4DC Logs", "m:logs")],
+            [("\U0001F6E0 Configuration", "m:config")],
         ],
     },
     "service": {
@@ -435,10 +468,18 @@ MENUS: Dict[str, dict] = {
              ("50 lines", "a:logs:50:logs")],
         ],
     },
+    # rows are built from xlx_ini.SECTIONS in AdminBot.render_menu()
+    "config": {
+        "title": "Configuration",
+        "parent": "main",
+        "rows": [],
+    },
 }
 
 BACK = "\u2B05\ufe0f Back"
 REFRESH = "\U0001F501 Refresh"
+LOCK = "\U0001F512"
+EDIT = "\u270F\ufe0f"
 
 
 def menu_path(menu_id: str) -> List[str]:
@@ -449,18 +490,44 @@ def menu_path(menu_id: str) -> List[str]:
     return path
 
 
+def section_crumbs(section: str) -> List[str]:
+    return menu_path("config") + ["[{}]".format(section)]
+
+
 # --------------------------------------------------------------------------
 # Bot
 # --------------------------------------------------------------------------
 
 @dataclass
-class PendingRestart:
+class Pending:
+    """An action waiting for its Confirm button."""
     nonce: str
+    kind: str           # "restart" or "config"
     user: dict
     chat_id: int
     message_id: int
-    back: Optional[str] = None
+    back: str           # where the Back button goes afterwards ("m:..")
+    data: dict = field(default_factory=dict)
     created: float = field(default_factory=time.monotonic)
+
+
+@dataclass
+class AwaitInput:
+    """An admin was asked to type the new value of a key."""
+    section: str
+    key: str
+    chat_id: int
+    message_id: int
+    expires: float
+
+
+@dataclass
+class ReloadWatch:
+    """Waiting for xlxd to re-read xlxd.ini after a live change."""
+    chat_id: int
+    since: float
+    deadline: float
+    keys: List[str]
 
 
 class AdminBot:
@@ -470,6 +537,8 @@ class AdminBot:
         "/status - state of the reflector service\n"
         "/logs [n] - last n log lines (default {}, max {})\n"
         "/restart - restart the reflector (asks for confirmation)\n"
+        "/config - xlxd.ini settings\n"
+        "/cancel - stop typing a value\n"
         "/help - this message")
 
     def __init__(self, cfg: Config, tg, audit: Audit):
@@ -477,7 +546,9 @@ class AdminBot:
         self.tg = tg
         self.audit = audit
         self.xlx = Reflector(cfg)
-        self.pending: Dict[str, PendingRestart] = {}
+        self.pending: Dict[str, Pending] = {}
+        self.awaiting: Dict[int, AwaitInput] = {}
+        self.watches: List[ReloadWatch] = []
         self.stop = False
         self.started_wall = time.time()
         self.offset = self._load_offset()
@@ -518,7 +589,9 @@ class AdminBot:
     def run_telegram(self) -> None:
         self._set_commands()
         while not self.stop:
-            payload = {"timeout": 50,
+            # Poll in short steps while something has to be checked
+            busy = self.watches or self.pending or self.awaiting
+            payload = {"timeout": 10 if busy else 50,
                        "allowed_updates": ["message", "callback_query"]}
             if self.offset is not None:
                 payload["offset"] = self.offset
@@ -527,16 +600,24 @@ class AdminBot:
                 if res and res.get("_status") == 409:
                     log.error("Another instance is polling with this token")
                 time.sleep(5)
-                continue
-            for upd in res.get("result", []):
-                self.offset = upd["update_id"] + 1
-                try:
-                    self.handle_update(upd)
-                except Exception:  # noqa: BLE001
-                    log.exception("Error while handling an update")
-            if res.get("result"):
-                self._save_offset()
+            else:
+                for upd in res.get("result", []):
+                    self.offset = upd["update_id"] + 1
+                    try:
+                        self.handle_update(upd)
+                    except Exception:  # noqa: BLE001
+                        log.exception("Error while handling an update")
+                if res.get("result"):
+                    self._save_offset()
+            self.housekeeping()
+
+    def housekeeping(self) -> None:
+        try:
             self.expire_pending()
+            self.expire_input()
+            self.check_watches()
+        except Exception:  # noqa: BLE001
+            log.exception("Error in housekeeping")
 
     def _set_commands(self) -> None:
         commands = [
@@ -544,6 +625,8 @@ class AdminBot:
             {"command": "status", "description": "Reflector service state"},
             {"command": "logs", "description": "Last reflector log lines"},
             {"command": "restart", "description": "Restart the reflector"},
+            {"command": "config", "description": "xlxd.ini settings"},
+            {"command": "cancel", "description": "Stop typing a value"},
             {"command": "help", "description": "Help"},
         ]
         # Only the admins' chats get the command menu
@@ -601,22 +684,34 @@ class AdminBot:
         return (menu_path(back) if back else []) + [leaf]
 
     @staticmethod
-    def result_buttons(refresh: Optional[str], back: Optional[str]) -> list:
+    def back_row(back: Optional[str], refresh: Optional[str] = None) -> list:
+        """back is callback data ('m:service', 'c:s:YSF') or a menu id."""
         row = []
         if refresh:
             row.append((REFRESH, refresh))
-        if back and back in MENUS:
-            row.append((BACK, "m:" + back))
+        if back:
+            if ":" not in back:
+                back = "m:" + back
+            row.append((BACK, back))
         return [row] if row else []
 
-    # ---- menus ----------------------------------------------------------
+    # ---- static menus ---------------------------------------------------
 
     def render_menu(self, menu_id: str):
         menu = MENUS[menu_id]
         rows = [list(r) for r in menu["rows"]]
+        text = self.header(menu_path(menu_id))
+        if menu_id == "config":
+            names = xlx_ini.SECTIONS
+            for i in range(0, len(names), 3):
+                rows.append([("[{}]".format(n), "c:s:" + n)
+                             for n in names[i:i + 3]])
+            rows.append([("\u21A9\ufe0f Undo last change", "c:u")])
+            text += ("\n{}\n{} editable \u00b7 {} read-only from Telegram"
+                     .format(esc(self.cfg.ini_path), EDIT, LOCK))
         if menu["parent"]:
             rows.append([(BACK, "m:" + menu["parent"])])
-        return self.header(menu_path(menu_id)), rows
+        return text, rows
 
     def show_menu(self, chat_id: int, message_id: Optional[int],
                   menu_id: str = "main") -> None:
@@ -627,13 +722,24 @@ class AdminBot:
 
     def on_text(self, user: dict, chat_id: int, text: str) -> None:
         text = (text or "").strip()
+        waiting = self.awaiting.pop(user.get("id"), None)
         if not text.startswith("/"):
+            if waiting and time.monotonic() < waiting.expires:
+                self.on_typed_value(user, chat_id, waiting, text)
             return
         parts = text.split()
         cmd = parts[0].split("@", 1)[0].lower()
         args = parts[1:]
-        if cmd in ("/start", "/menu"):
+        if cmd == "/cancel":
+            self.show(chat_id, None, "Nothing to cancel." if not waiting
+                      else "Cancelled, nothing was changed.",
+                      self.back_row("c:k:{}:{}".format(waiting.section,
+                                                       waiting.key)
+                                    if waiting else "main"))
+        elif cmd in ("/start", "/menu"):
             self.show_menu(chat_id, None, "main")
+        elif cmd == "/config":
+            self.show_menu(chat_id, None, "config")
         elif cmd == "/help":
             self.show(chat_id, None, self.HELP.format(
                 VERSION, self.cfg.logs_default, self.cfg.logs_max),
@@ -660,20 +766,22 @@ class AdminBot:
         chat_id = msg.get("chat", {}).get("id", user.get("id"))
         message_id = msg.get("message_id")
         kind, _, rest = data.partition(":")
+        if kind in ("y", "n"):
+            self.on_confirm(user, cb_id, message_id, kind, rest)
+            return
+        self.tg.answer_callback(cb_id)
+        # Any other button ends a pending "type a value"
+        self.awaiting.pop(user.get("id"), None)
         if kind == "m":
-            self.tg.answer_callback(cb_id)
             if rest in MENUS:
                 self.show_menu(chat_id, message_id, rest)
         elif kind == "a":
-            self.tg.answer_callback(cb_id)
             fields = (rest.split(":") + ["-", "-", "-"])[:3]
             back = fields[2] if fields[2] in MENUS else None
             self.run_action(user, chat_id, message_id, fields[0], fields[1],
                             back)
-        elif kind in ("rs", "cx"):
-            self.on_confirm(user, cb_id, message_id, kind, rest)
-        else:
-            self.tg.answer_callback(cb_id)
+        elif kind == "c":
+            self.on_config_button(user, chat_id, message_id, rest)
 
     # ---- actions --------------------------------------------------------
 
@@ -685,8 +793,8 @@ class AdminBot:
         if action == "status":
             self.audit.write(user, "status", change=False)
             self.show(chat_id, message_id, self.render_status(back),
-                      self.result_buttons("a:status:-:{}".format(back or "-"),
-                                          back or "main"))
+                      self.back_row(back or "main",
+                                    "a:status:-:{}".format(back or "-")))
         elif action == "logs":
             n = int(arg) if arg.isdigit() else self.cfg.logs_default
             n = max(1, min(n, self.cfg.logs_max))
@@ -696,10 +804,11 @@ class AdminBot:
                                time.strftime("%H:%M:%S")) + "\n" + \
                 self.log_text("Last {} lines of {}".format(
                     n, self.cfg.service), self.xlx.journal(n))
-            self.show(chat_id, message_id, text, self.result_buttons(
-                "a:logs:{}:{}".format(n, back or "-"), back or "main"))
+            self.show(chat_id, message_id, text, self.back_row(
+                back or "main", "a:logs:{}:{}".format(n, back or "-")))
         elif action == "restart":
-            self.start_restart(user, chat_id, message_id, back)
+            self.start_restart(user, chat_id, message_id,
+                               "m:" + (back or "main"))
 
     def render_status(self, back: Optional[str] = None) -> str:
         st = self.xlx.unit_state()
@@ -739,42 +848,465 @@ class AdminBot:
         return "\n".join(lines)
 
     @staticmethod
-    def log_text(title: str, body: str) -> str:
+    def log_text(title: str, body: str, limit: int = TG_MAX_CHARS) -> str:
         body = body or "(no lines)"
-        budget = TG_MAX_CHARS - len(title) - 20
+        budget = limit - len(title) - 20
         if len(body) > budget:
             # keep the newest lines, cut at a line start
             body = body[-budget:]
             body = "\u2026" + body[body.find("\n"):] if "\n" in body else body
         return "<b>{}</b>\n<pre>{}</pre>".format(esc(title), esc(body))
 
-    # ---- restart --------------------------------------------------------
+    # ---- configuration: reading -----------------------------------------
 
-    def start_restart(self, user: dict, chat_id: int,
-                      message_id: Optional[int], back: Optional[str]) -> None:
-        # one pending confirmation per admin
+    def load_ini(self):
+        """(IniFile, None) or (None, error text)."""
+        try:
+            return xlx_ini.IniFile.load(self.cfg.ini_path), None
+        except PermissionError:
+            return None, ("Cannot read {} (permission denied). It must be "
+                          "readable by the group xlxadmin, see the README."
+                          .format(self.cfg.ini_path))
+        except OSError as exc:
+            return None, "Cannot read {}: {}".format(self.cfg.ini_path, exc)
+
+    def on_config_button(self, user: dict, chat_id: int,
+                         message_id: Optional[int], rest: str) -> None:
+        parts = rest.split(":")
+        op = parts[0]
+        if op == "u":
+            self.preview_undo(user, chat_id, message_id)
+            return
+        section = parts[1] if len(parts) > 1 else ""
+        if section not in xlx_ini.SECTIONS:
+            self.show_menu(chat_id, message_id, "config")
+            return
+        if op == "s":
+            self.show_section(chat_id, message_id, section)
+            return
+        key = xlx_ini.find_key(section, parts[2] if len(parts) > 2 else "")
+        if key is None:
+            self.show_section(chat_id, message_id, section)
+        elif op == "k":
+            self.show_key(chat_id, message_id, key)
+        elif op == "v" and len(parts) > 3:
+            self.preview_change(user, chat_id, message_id, key, "set",
+                                parts[3])
+        elif op == "d":
+            self.preview_change(user, chat_id, message_id, key, "default")
+        elif op == "i" and key.editable:
+            self.ask_value(user, chat_id, message_id, key)
+        else:
+            self.show_key(chat_id, message_id, key)
+
+    def show_section(self, chat_id: int, message_id: Optional[int],
+                     section: str) -> None:
+        ini, err = self.load_ini()
+        lines = [self.header(section_crumbs(section))]
+        if err:
+            self.show(chat_id, message_id, "\n".join(lines + [esc(err)]),
+                      self.back_row("m:config"))
+            return
+        rows, row = [], []
+        for key in xlx_ini.keys_of(section):
+            value = ini.value(key)
+            text = esc(xlx_ini.shown(key, ini.effective(key)
+                                     if key.kind != xlx_ini.APIKEY
+                                     else value))
+            note = " <i>(default)</i>" if value is None and \
+                key.kind != xlx_ini.APIKEY else ""
+            bad = " \u26A0\ufe0f" if ini.bad_lines(key) else ""
+            lines.append("{} <code>{}</code> = <b>{}</b>{}{}".format(
+                EDIT if key.editable else LOCK, esc(key.name), text, note,
+                bad))
+            row.append(("{} {}".format(EDIT if key.editable else LOCK,
+                                       key.name),
+                        "c:k:{}:{}".format(section, key.name)))
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        if any(ini.bad_lines(k) for k in xlx_ini.keys_of(section)):
+            lines.append("\u26A0\ufe0f = a line xlxd ignores (bad value)")
+        rows += self.back_row("m:config")
+        self.show(chat_id, message_id, "\n".join(lines), rows)
+
+    def show_key(self, chat_id: int, message_id: Optional[int],
+                 key: xlx_ini.Key) -> None:
+        ini, err = self.load_ini()
+        crumbs = section_crumbs(key.section) + [key.name]
+        if err:
+            self.show(chat_id, message_id,
+                      self.header(crumbs) + "\n" + esc(err),
+                      self.back_row("c:s:" + key.section))
+            return
+        value = ini.value(key)
+        lines = [self.header(crumbs)]
+        if key.help:
+            lines.append(esc(key.help))
+        lines.append("")
+        if key.kind == xlx_ini.APIKEY:
+            lines.append("Value: <b>{}</b> (never shown)".format(
+                xlx_ini.shown(key, value)))
+        else:
+            lines.append("Value: <b>{}</b>{}".format(
+                esc(xlx_ini.shown(key, ini.effective(key))),
+                " (not in the file, default)" if value is None else ""))
+            lines.append("Default: {}".format(
+                "none, required" if key.id in xlx_ini.NO_DEFAULT
+                else esc(xlx_ini.shown(key, key.default))))
+        for e in ini.bad_lines(key):
+            lines.append("\u26A0\ufe0f line {} is ignored by xlxd: "
+                         "<code>{}</code>".format(
+                             e.line + 1,
+                             esc(e.raw) if key.kind != xlx_ini.APIKEY
+                             else "(hidden)"))
+        lines.append("Valid: {}".format(esc(xlx_ini.describe_range(key))))
+        lines.append("Applies: {}".format(
+            "live, within 3 min, no restart" if key.live
+            else "<b>needs a restart</b> of xlxd"))
+        rows = []
+        if not key.editable:
+            lines.append("\n{} Read-only from Telegram.".format(LOCK))
+        else:
+            base = "{}:{}".format(key.section, key.name)
+            if key.kind == xlx_ini.INT and (key.vmin, key.vmax) == (0, 1):
+                rows.append([("1 (on)", "c:v:{}:1".format(base)),
+                             ("0 (off)", "c:v:{}:0".format(base))])
+            elif key.kind == xlx_ini.MODULE:
+                letters = [chr(ord("A") + i)
+                           for i in range(xlx_ini.NB_OF_MODULES)]
+                for i in range(0, len(letters), 7):
+                    rows.append([(c, "c:v:{}:{}".format(base, c))
+                                 for c in letters[i:i + 7]])
+            else:
+                rows.append([("{} Type a new value".format(EDIT),
+                              "c:i:" + base)])
+            if (key.id not in xlx_ini.NO_DEFAULT and
+                    ini.entries.get(key.id)):
+                rows.append([("\u21A9\ufe0f Back to default ({})".format(
+                    xlx_ini.shown(key, key.default)), "c:d:" + base)])
+        rows += self.back_row("c:s:" + key.section)
+        self.show(chat_id, message_id, "\n".join(lines), rows)
+
+    def ask_value(self, user: dict, chat_id: int, message_id: Optional[int],
+                  key: xlx_ini.Key) -> None:
+        self.awaiting[user["id"]] = AwaitInput(
+            key.section, key.name, chat_id, message_id,
+            time.monotonic() + self.cfg.input_timeout)
+        text = ("{}\n{} Send the new value of <code>{}</code> as a "
+                "message.\nValid: {}\nWaiting {:.0f} s. /cancel to stop."
+                .format(self.header(section_crumbs(key.section) +
+                                    [key.name]),
+                        EDIT, esc(key.name),
+                        esc(xlx_ini.describe_range(key)),
+                        self.cfg.input_timeout))
+        self.show(chat_id, message_id, text,
+                  [[("Cancel", "c:k:{}:{}".format(key.section, key.name))]])
+
+    def expire_input(self) -> None:
+        now = time.monotonic()
+        for uid, w in list(self.awaiting.items()):
+            if now >= w.expires:
+                del self.awaiting[uid]
+                self.tg.edit(w.chat_id, w.message_id,
+                             "\u231B No value received, nothing was "
+                             "changed.",
+                             self.back_row("c:k:{}:{}".format(w.section,
+                                                              w.key)))
+
+    def on_typed_value(self, user: dict, chat_id: int, w: AwaitInput,
+                       text: str) -> None:
+        key = xlx_ini.find_key(w.section, w.key)
+        if key is None:
+            return
+        # The prompt message stops asking; the preview comes as a new one
+        self.tg.edit(w.chat_id, w.message_id,
+                     "{} Value for <code>{}</code> received.".format(
+                         EDIT, esc(key.name)))
+        self.preview_change(user, chat_id, None, key, "set", text)
+
+    # ---- configuration: changes -----------------------------------------
+
+    @staticmethod
+    def line_diff(before: str, after: str) -> str:
+        """Changed lines of the file, API key lines hidden."""
+        out = []
+        for line in difflib.unified_diff(before.split("\n"),
+                                         after.split("\n"),
+                                         lineterm="", n=0):
+            if line.startswith(("---", "+++", "@@")):
+                continue
+            if re.match(r"^[+-]\s*[#;]*\s*APIKEY\s*=", line):
+                line = line[0] + "APIKEY=" + xlx_ini.MASK
+            out.append(line)
+        return "\n".join(out)
+
+    def preview_change(self, user: dict, chat_id: int,
+                       message_id: Optional[int], key: xlx_ini.Key, op: str,
+                       value: str = "") -> None:
+        ini, err = self.load_ini()
+        crumbs = section_crumbs(key.section) + [key.name]
+        back = "c:k:{}:{}".format(key.section, key.name)
+        if err:
+            self.show(chat_id, message_id, self.header(crumbs) + "\n" +
+                      esc(err), self.back_row(back))
+            return
+        try:
+            key, new_text, old, new = xlx_ini.plan_change(
+                ini, key.section, key.name, op, value)
+        except xlx_ini.ChangeError as exc:
+            rows = []
+            if op == "set" and key.editable and not (
+                    key.kind == xlx_ini.MODULE or
+                    (key.kind == xlx_ini.INT and
+                     (key.vmin, key.vmax) == (0, 1))):
+                rows.append([("{} Type again".format(EDIT),
+                              "c:i:{}:{}".format(key.section, key.name))])
+            self.show(chat_id, message_id,
+                      "{}\n\u274C {}".format(self.header(crumbs), esc(exc)),
+                      rows + self.back_row(back))
+            return
+        old_eff = old if old is not None else key.default
+        new_eff = new if new is not None else key.default
+        lines = [self.header(crumbs),
+                 "\u26A0\ufe0f <b>Change {}?</b>".format(esc(key.name)),
+                 "<b>{}</b> \u2192 <b>{}</b>{}".format(
+                     esc(xlx_ini.shown(key, old_eff)),
+                     esc(xlx_ini.shown(key, new_eff)),
+                     " (default)" if new is None else ""),
+                 "<pre>{}</pre>".format(esc(self.line_diff(ini.text,
+                                                           new_text)))]
+        if key.live:
+            lines.append("Applies live: xlxd re-reads the file within "
+                         "3 min, no restart.")
+        else:
+            lines.append("<b>Needs a restart</b>: xlxd keeps {} until it "
+                         "is restarted.".format(
+                             esc(xlx_ini.shown(key, old_eff))))
+        if key.id == "REFLECTOR.CALLSIGN":
+            lines.append("The new callsign is used after the restart, also "
+                         "by peers, dashboards and the monitor bot.")
+        lines.append("A backup is made first. This button expires in "
+                     "{:.0f} s.".format(self.cfg.confirm_timeout))
+        nonce = secrets.token_hex(8)
+        mid = self.show(chat_id, message_id, "\n".join(lines),
+                        [[("\u2705 Confirm", "y:" + nonce),
+                          ("Cancel", "n:" + nonce)]])
+        if mid is None:
+            return
+        self.drop_pending_of(user)
+        self.pending[nonce] = Pending(
+            nonce, "config", user, chat_id, mid, back,
+            {"op": op, "section": key.section, "key": key.name,
+             "value": new or "", "base": ini.digest,
+             "summary": "{}: {} -> {}".format(
+                 key.id, xlx_ini.shown(key, old), xlx_ini.shown(key, new))})
+        self.audit.write(user, "config_requested",
+                         detail=self.pending[nonce].data["summary"])
+
+    def preview_undo(self, user: dict, chat_id: int,
+                     message_id: Optional[int]) -> None:
+        crumbs = menu_path("config") + ["Undo"]
+        back = "m:config"
+        ini, err = self.load_ini()
+        newest = None
+        try:
+            names = sorted((n for n in os.listdir(self.cfg.backup_dir)
+                            if re.fullmatch(
+                                r"xlxd\.ini\.\d{8}-\d{6}(?:-\d+)?", n)),
+                           reverse=True)
+            newest = names[0] if names else None
+        except OSError as exc:
+            err = err or "Cannot list {}: {}".format(self.cfg.backup_dir, exc)
+        if err or newest is None:
+            self.show(chat_id, message_id, "{}\n{}".format(
+                self.header(crumbs),
+                esc(err or "No change made by the bot to undo.")),
+                self.back_row(back))
+            return
+        try:
+            old = xlx_ini.IniFile.load(os.path.join(self.cfg.backup_dir,
+                                                    newest))
+        except OSError as exc:
+            self.show(chat_id, message_id, "{}\nCannot read {}: {}".format(
+                self.header(crumbs), esc(newest), esc(exc)),
+                self.back_row(back))
+            return
+        changes = xlx_ini.diff_values(ini, old)
+        stamp = re.search(r"(\d{8})-(\d{6})", newest).groups()
+        when = "{}-{}-{} {}:{}:{}".format(stamp[0][:4], stamp[0][4:6],
+                                          stamp[0][6:], stamp[1][:2],
+                                          stamp[1][2:4], stamp[1][4:])
+        lines = [self.header(crumbs),
+                 "Backup made before the last change, {}".format(when)]
+        if not changes:
+            lines.append("It has the same values as xlxd.ini: nothing to "
+                         "undo.")
+            self.show(chat_id, message_id, "\n".join(lines),
+                      self.back_row(back))
+            return
+        lines.append("\u26A0\ufe0f <b>Restore it?</b>")
+        for k, o, n in changes:
+            lines.append("<code>{}</code>: {} \u2192 <b>{}</b>{}".format(
+                esc(k.id), esc(o), esc(n),
+                "" if k.live else " (restart)"))
+        locked = [k.name for k, _o, _n in changes if not k.editable]
+        if locked:
+            lines.append("\u274C {} changed outside the bot since then; "
+                         "undo is refused, restore by hand.".format(
+                             esc(", ".join(locked))))
+            self.show(chat_id, message_id, "\n".join(lines),
+                      self.back_row(back))
+            return
+        lines.append("The current file is backed up first. This button "
+                     "expires in {:.0f} s.".format(self.cfg.confirm_timeout))
+        nonce = secrets.token_hex(8)
+        mid = self.show(chat_id, message_id, "\n".join(lines),
+                        [[("\u2705 Confirm undo", "y:" + nonce),
+                          ("Cancel", "n:" + nonce)]])
+        if mid is None:
+            return
+        self.drop_pending_of(user)
+        summary = "; ".join("{}: {} -> {}".format(k.id, o, n)
+                            for k, o, n in changes)
+        self.pending[nonce] = Pending(
+            nonce, "config", user, chat_id, mid, back,
+            {"op": "undo", "backup": newest, "base": ini.digest,
+             "summary": "undo {} ({})".format(newest, summary)})
+        self.audit.write(user, "config_requested",
+                         detail=self.pending[nonce].data["summary"])
+
+    def apply_config(self, p: Pending) -> None:
+        """Sends the request to the root helper and reports the result."""
+        user, data = p.user, p.data
+        req_id = secrets.token_hex(8)
+        request = {"id": req_id, "user": user.get("id"), "op": data["op"],
+                   "base": data["base"]}
+        for name in ("section", "key", "value", "backup"):
+            if name in data:
+                request[name] = data[name]
+        done = self.back_row(p.back)
+        if self.cfg.dry_run:
+            self.tg.edit(p.chat_id, p.message_id,
+                         "[dry-run] Would ask xlx_admin_apply for: "
+                         "{}".format(esc(json.dumps(
+                             {k: v for k, v in request.items()
+                              if k != "base"}))), done)
+            self.audit.write(user, "config_result", "dry-run",
+                             data["summary"])
+            return
+        try:
+            tmp = "{}.{}.tmp".format(self.cfg.apply_request, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(request, fh)
+            os.replace(tmp, self.cfg.apply_request)
+        except OSError as exc:
+            self.tg.edit(p.chat_id, p.message_id,
+                         "\u274C Cannot write the request: {}".format(
+                             esc(exc)), done)
+            self.audit.write(user, "config_result", "failed", str(exc))
+            return
+        result = self.wait_result(req_id)
+        if result is None:
+            self.tg.edit(p.chat_id, p.message_id,
+                         "\u274C No answer from the helper within {:.0f} s. "
+                         "Is xlx_admin_apply.path enabled?".format(
+                             self.cfg.apply_wait), done)
+            self.audit.write(user, "config_result", "no_answer",
+                             data["summary"])
+            return
+        if not result.get("ok"):
+            self.tg.edit(p.chat_id, p.message_id,
+                         "\u274C Not written: {}".format(
+                             esc(result.get("error", "?"))), done)
+            self.audit.write(user, "config_result", "refused",
+                             "{} ({})".format(data["summary"],
+                                              result.get("error", "")))
+            return
+        changes = result.get("changes", [])
+        lines = ["\u2705 <b>xlxd.ini saved</b>"]
+        for key_id, old, new in changes:
+            lines.append("<code>{}</code>: {} \u2192 <b>{}</b>".format(
+                esc(key_id), esc(old), esc(new)))
+        if not changes:
+            # e.g. a key commented out whose value already was the default
+            lines.append("{} (the value in use does not change)".format(
+                esc(data["summary"])))
+        lines.append("Backup: <code>{}</code>".format(
+            esc(result.get("backup", "?"))))
+        live = [c[0] for c in changes
+                if xlx_ini.KEY_BY_ID.get(c[0]) and
+                xlx_ini.KEY_BY_ID[c[0]].live]
+        rows = []
+        if live:
+            lines.append("\u23F3 xlxd re-reads the file within 3 min; I "
+                         "will tell you when it does.")
+            self.watches = [w for w in self.watches
+                            if w.chat_id != p.chat_id]
+            self.watches.append(ReloadWatch(
+                p.chat_id, time.time() - 1,
+                time.monotonic() + self.cfg.reload_watch, live))
+        if result.get("restart"):
+            lines.append("\U0001F504 <b>Restart needed</b> for the change "
+                         "to take effect.")
+            rows.append([("\U0001F504 Restart now", "a:restart:-:config")])
+        self.tg.edit(p.chat_id, p.message_id, "\n".join(lines),
+                     rows + done)
+        self.audit.write(user, "config_result", "ok", "{} backup={}".format(
+            "; ".join("{}: {} -> {}".format(*c) for c in changes) or
+            data["summary"], result.get("backup", "")))
+
+    def wait_result(self, req_id: str) -> Optional[dict]:
+        deadline = time.monotonic() + self.cfg.apply_wait
+        while time.monotonic() < deadline and not self.stop:
+            time.sleep(0.5)
+            try:
+                with open(self.cfg.apply_result, "r",
+                          encoding="utf-8") as fh:
+                    result = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if isinstance(result, dict) and result.get("id") == req_id:
+                return result
+        return None
+
+    def check_watches(self) -> None:
+        """Reports when xlxd re-read xlxd.ini after a live change."""
+        for w in list(self.watches):
+            text = self.xlx.journal(0, since=w.since)
+            lines = text.splitlines()
+            idx = next((i for i, line in enumerate(lines)
+                        if "Config: reloading" in line), None)
+            if idx is not None:
+                self.watches.remove(w)
+                after = lines[idx:]
+                notes = [line for line in after
+                         if re.search(r"Config: (line \d+ ignored|.* "
+                                      r"changed to .*still using)", line)]
+                msg = "\U0001F501 xlxd re-read xlxd.ini: {} in use.".format(
+                    ", ".join(w.keys))
+                if notes:
+                    msg += "\n" + self.log_text("xlxd reported",
+                                                "\n".join(notes[-10:]),
+                                                limit=2500)
+                else:
+                    msg += "\nNo errors reported."
+                self.tg.send(w.chat_id, msg)
+            elif time.monotonic() >= w.deadline:
+                self.watches.remove(w)
+                self.tg.send(w.chat_id, "\u26A0\ufe0f xlxd did not report "
+                             "re-reading xlxd.ini in {:.0f} min. Check "
+                             "/logs.".format(self.cfg.reload_watch / 60))
+
+    # ---- confirmations --------------------------------------------------
+
+    def drop_pending_of(self, user: dict) -> None:
+        """One pending confirmation per admin."""
         for nonce, p in list(self.pending.items()):
             if p.user.get("id") == user.get("id"):
                 del self.pending[nonce]
-        xml = self.xlx.xml_summary()
-        impact = ("{} and {} will be disconnected".format(
-            plural(xml["nodes"], "node", "nodes"),
-            plural(xml["peers"], "link", "links")) if xml else
-            "connected stations will be disconnected")
-        nonce = secrets.token_hex(8)
-        text = ("{}\n\u26A0\ufe0f <b>Restart {}?</b>\n{}.\n"
-                "This button expires in {:.0f} s.".format(
-                    self.header(self.crumbs(back, "Restart")),
-                    esc(self.cfg.service),
-                    esc(impact), self.cfg.confirm_timeout))
-        buttons = [[("\u2705 Confirm restart", "rs:" + nonce),
-                    ("Cancel", "cx:" + nonce)]]
-        mid = self.show(chat_id, message_id, text, buttons)
-        if mid is None:
-            return
-        self.pending[nonce] = PendingRestart(nonce, user, chat_id, mid,
-                                             back or "main")
-        self.audit.write(user, "restart_requested", detail=impact)
 
     def expire_pending(self) -> None:
         now = time.monotonic()
@@ -782,10 +1314,9 @@ class AdminBot:
             if now - p.created > self.cfg.confirm_timeout:
                 del self.pending[nonce]
                 self.tg.edit(p.chat_id, p.message_id,
-                             "\u231B Restart not confirmed in time, "
-                             "nothing was done.",
-                             self.result_buttons(None, p.back))
-                self.audit.write(p.user, "restart_expired")
+                             "\u231B Not confirmed in time, nothing was "
+                             "done.", self.back_row(p.back))
+                self.audit.write(p.user, "{}_expired".format(p.kind))
 
     def on_confirm(self, user: dict, cb_id: str, message_id: Optional[int],
                    kind: str, nonce: str) -> None:
@@ -795,23 +1326,56 @@ class AdminBot:
             self.tg.answer_callback(cb_id, "This button is no longer valid")
             return
         del self.pending[nonce]
-        if kind == "cx":
+        if kind == "n":
             self.tg.answer_callback(cb_id, "Cancelled")
             self.tg.edit(p.chat_id, p.message_id,
-                         "Restart cancelled, nothing was done.",
-                         self.result_buttons(None, p.back))
-            self.audit.write(user, "restart_cancelled")
+                         "Cancelled, nothing was done.",
+                         self.back_row(p.back))
+            self.audit.write(user, "{}_cancelled".format(p.kind))
             return
-        self.tg.answer_callback(cb_id, "Restarting\u2026")
-        self.tg.edit(p.chat_id, p.message_id,
-                     "\U0001F504 Restarting {}\u2026".format(
-                         esc(self.cfg.service)))
-        self.audit.write(user, "restart_confirmed")
-        self.do_restart(user, p.chat_id, p.message_id, p.back)
+        self.audit.write(user, "{}_confirmed".format(p.kind),
+                         detail=p.data.get("summary", ""))
+        if p.kind == "restart":
+            self.tg.answer_callback(cb_id, "Restarting\u2026")
+            self.tg.edit(p.chat_id, p.message_id,
+                         "\U0001F504 Restarting {}\u2026".format(
+                             esc(self.cfg.service)))
+            self.do_restart(user, p.chat_id, p.message_id, p.back)
+        elif p.kind == "config":
+            self.tg.answer_callback(cb_id, "Writing\u2026")
+            self.tg.edit(p.chat_id, p.message_id,
+                         "\u23F3 Writing xlxd.ini\u2026")
+            self.apply_config(p)
+
+    # ---- restart --------------------------------------------------------
+
+    def start_restart(self, user: dict, chat_id: int,
+                      message_id: Optional[int], back: str) -> None:
+        xml = self.xlx.xml_summary()
+        impact = ("{} and {} will be disconnected".format(
+            plural(xml["nodes"], "node", "nodes"),
+            plural(xml["peers"], "link", "links")) if xml else
+            "connected stations will be disconnected")
+        nonce = secrets.token_hex(8)
+        menu = back[2:] if back.startswith("m:") else None
+        text = ("{}\n\u26A0\ufe0f <b>Restart {}?</b>\n{}.\n"
+                "This button expires in {:.0f} s.".format(
+                    self.header(self.crumbs(menu, "Restart")),
+                    esc(self.cfg.service), esc(impact),
+                    self.cfg.confirm_timeout))
+        buttons = [[("\u2705 Confirm restart", "y:" + nonce),
+                    ("Cancel", "n:" + nonce)]]
+        mid = self.show(chat_id, message_id, text, buttons)
+        if mid is None:
+            return
+        self.drop_pending_of(user)
+        self.pending[nonce] = Pending(nonce, "restart", user, chat_id, mid,
+                                      back, {"summary": impact})
+        self.audit.write(user, "restart_requested", detail=impact)
 
     def do_restart(self, user: dict, chat_id: int, message_id: int,
-                   back: Optional[str] = None) -> None:
-        done_buttons = self.result_buttons(None, back)
+                   back: str = "m:main") -> None:
+        done_buttons = self.back_row(back)
         before = self.xlx.unit_state()
         asked = time.time()
         if self.cfg.dry_run:
@@ -852,6 +1416,9 @@ class AdminBot:
         self.audit.write(user, "restart_result", result,
                          "pid {} -> {}".format(before.get("MainPID", "?"),
                                                after.get("MainPID", "?")))
+        # A restart also re-reads xlxd.ini: pending reload watches are done
+        if result == "ok":
+            self.watches = [w for w in self.watches if w.chat_id != chat_id]
         if result != "ok" and log_tail:
             self.show(chat_id, None, self.log_text(
                 "Log since the request",
@@ -882,15 +1449,17 @@ class AdminBot:
 
     def run_console(self) -> None:
         admin = {"id": self.cfg.admins[0], "username": "dry-run"}
-        print("Dry-run as admin {}: type /menu, /status, /logs 5, /restart; "
-              "press a button by typing its number. Ctrl-D quits."
+        print("Dry-run as admin {}: type /menu, /config, /status, /logs 5, "
+              "/restart; press a button by typing its number; any other "
+              "text answers a 'type a value' prompt. Ctrl-D quits."
               .format(admin["id"]), flush=True)
         for line in sys.stdin:
             line = line.strip()
             if self.stop:
                 break
             buttons = getattr(self.tg, "buttons", [])
-            if line.isdigit() and 1 <= int(line) <= len(buttons):
+            if (line.isdigit() and 1 <= int(line) <= len(buttons) and
+                    admin["id"] not in self.awaiting):
                 mid, label, data = buttons[int(line) - 1]
                 print("> pressed: {}".format(label), flush=True)
                 msg = {"message_id": mid,
@@ -898,6 +1467,7 @@ class AdminBot:
                 self.on_callback(admin, "0", msg, data)
             else:
                 self.on_text(admin, admin["id"], line)
+            self.housekeeping()
 
 
 # --------------------------------------------------------------------------
@@ -908,7 +1478,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(
         description="Telegram admin bot for an XLXd reflector")
     ap.add_argument("--dry-run", action="store_true",
-                    help="console instead of Telegram, restart simulated")
+                    help="console instead of Telegram, changes simulated")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
