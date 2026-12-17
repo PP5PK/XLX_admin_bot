@@ -3,9 +3,14 @@
 xlx_admin_bot.py - Telegram admin bot for an XLXd 2.7.2+ reflector.
 
 Phase 1 commands (private chat only, authorised Telegram ids only):
+  /menu          button menu (inline keyboard) with submenus per category
   /status        state of xlxd.service, version, stations and links
   /logs [n]      last n lines of the xlxd journal (default 20, max 50)
   /restart       restart xlxd.service after a "Confirm" button
+
+The menu is one message that is edited in place as the admin moves through
+it, like @BotFather's menus. Menus are declared in MENUS; a new category is
+a new entry there plus, for a new action, a branch in AdminBot.run_action().
 
 The bot runs as an unprivileged user. It never calls systemctl restart
 itself: it drops a request file that a root-owned systemd path unit
@@ -19,8 +24,9 @@ Configuration is read from environment variables, see Config.from_env().
 Only the Python standard library is used.
 
 Run `xlx_admin_bot.py --dry-run` to use the console instead of Telegram:
-commands are typed on stdin as the first admin id, and the restart is only
-simulated (no request file is written).
+commands are typed on stdin as the first admin id, buttons are pressed by
+typing their number, and the restart is only simulated (no request file is
+written).
 """
 
 import argparse
@@ -40,7 +46,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 log = logging.getLogger("xlx_admin_bot")
 
@@ -283,6 +289,7 @@ class Reflector:
 # Telegram transport
 # --------------------------------------------------------------------------
 
+
 class Telegram:
     def __init__(self, token: str):
         self.token = token
@@ -318,8 +325,10 @@ class Telegram:
                 time.sleep(float(wait) + 1)
                 continue
             if res is not None:  # an API error: retrying will not help
-                log.warning("%s failed: %s", method,
-                            res.get("description", "?"))
+                desc = res.get("description", "?")
+                # A Refresh that changed nothing is not an error
+                if "not modified" not in desc:
+                    log.warning("%s failed: %s", method, desc)
                 return res
             time.sleep(2 * (attempt + 1))  # network error: try again
         return None
@@ -333,37 +342,111 @@ class Telegram:
         if thread_id is not None and thread_id != 1:
             payload["message_thread_id"] = thread_id
         if buttons:
-            payload["reply_markup"] = {"inline_keyboard": buttons}
+            payload["reply_markup"] = {"inline_keyboard": keyboard(buttons)}
         return self.call_retry("sendMessage", payload)
 
-    def edit(self, chat_id, message_id: int, text: str) -> None:
+    def edit(self, chat_id, message_id: int, text: str,
+             buttons: Optional[list] = None) -> Optional[dict]:
         # editMessageText does not take a thread id; no buttons = removed
-        self.call_retry("editMessageText", {
-            "chat_id": chat_id, "message_id": message_id, "text": text,
-            "parse_mode": "HTML", "disable_web_page_preview": True})
+        payload = {"chat_id": chat_id, "message_id": message_id,
+                   "text": text, "parse_mode": "HTML",
+                   "disable_web_page_preview": True}
+        if buttons:
+            payload["reply_markup"] = {"inline_keyboard": keyboard(buttons)}
+        return self.call_retry("editMessageText", payload)
 
     def answer_callback(self, callback_id: str, text: str = "") -> None:
         self.call("answerCallbackQuery",
                   {"callback_query_id": callback_id, "text": text})
 
 
+def keyboard(rows: list) -> list:
+    """[[(label, data), ...], ...] -> Telegram inline_keyboard."""
+    return [[{"text": label, "callback_data": data} for label, data in row]
+            for row in rows]
+
+
 class ConsoleTelegram:
-    """Dry-run stand-in: prints what would be sent."""
+    """Dry-run stand-in: prints what would be sent and numbers the buttons
+    so they can be pressed by typing the number."""
+
+    def __init__(self):
+        self.next_id = 1
+        self.buttons: List[tuple] = []  # (message_id, label, data)
+
+    def _show(self, tag: str, message_id: int, text: str, buttons) -> None:
+        print("[{} #{}] {}".format(tag, message_id, plain(text)), flush=True)
+        self.buttons = []
+        if buttons:
+            for row in buttons:
+                cells = []
+                for label, data in row:
+                    self.buttons.append((message_id, label, data))
+                    cells.append("[{}] {}".format(len(self.buttons), label))
+                print("    " + "   ".join(cells), flush=True)
 
     def send(self, chat_id, text, thread_id=None, buttons=None):
-        print("[BOT -> {}] {}".format(chat_id, plain(text)), flush=True)
-        if buttons:
-            labels = [b["text"] for row in buttons for b in row]
-            print("[BUTTONS] {}  (type 'confirm' or 'cancel')".format(
-                " | ".join(labels)), flush=True)
-        return {"ok": True, "result": {"message_id": 1}}
+        mid = self.next_id
+        self.next_id += 1
+        self._show("BOT", mid, text, buttons)
+        return {"ok": True, "result": {"message_id": mid}}
 
-    def edit(self, chat_id, message_id, text):
-        print("[BOT edit] {}".format(plain(text)), flush=True)
+    def edit(self, chat_id, message_id, text, buttons=None):
+        self._show("EDIT", message_id, text, buttons)
+        return {"ok": True}
 
     def answer_callback(self, callback_id, text=""):
         if text:
             print("[TOAST] {}".format(text), flush=True)
+
+
+# --------------------------------------------------------------------------
+# Menus
+# --------------------------------------------------------------------------
+
+# Button data (Telegram limit: 64 bytes):
+#   m:<menu>                       open a menu
+#   a:<action>:<arg>:<back menu>   run an action ("-" = no argument)
+#   rs:<nonce> / cx:<nonce>        confirm / cancel a pending restart
+# A "Back" button to the parent is added to every menu automatically.
+MENUS: Dict[str, dict] = {
+    "main": {
+        "title": "Main menu",
+        "parent": None,
+        "rows": [
+            [("\U0001F4CA Status", "a:status:-:main")],
+            [("\u2699\ufe0f Service", "m:service"),
+             ("\U0001F4DC Logs", "m:logs")],
+        ],
+    },
+    "service": {
+        "title": "Service",
+        "parent": "main",
+        "rows": [
+            [("\U0001F4CA Status", "a:status:-:service"),
+             ("\U0001F504 Restart", "a:restart:-:service")],
+        ],
+    },
+    "logs": {
+        "title": "Logs",
+        "parent": "main",
+        "rows": [
+            [("10 lines", "a:logs:10:logs"), ("20 lines", "a:logs:20:logs"),
+             ("50 lines", "a:logs:50:logs")],
+        ],
+    },
+}
+
+BACK = "\u2B05\ufe0f Back"
+REFRESH = "\U0001F501 Refresh"
+
+
+def menu_path(menu_id: str) -> List[str]:
+    path = []
+    while menu_id:
+        path.insert(0, MENUS[menu_id]["title"])
+        menu_id = MENUS[menu_id]["parent"]
+    return path
 
 
 # --------------------------------------------------------------------------
@@ -376,12 +459,14 @@ class PendingRestart:
     user: dict
     chat_id: int
     message_id: int
+    back: Optional[str] = None
     created: float = field(default_factory=time.monotonic)
 
 
 class AdminBot:
     HELP = (
         "<b>XLX admin bot</b> v{}\n"
+        "/menu - button menu\n"
         "/status - state of the reflector service\n"
         "/logs [n] - last n log lines (default {}, max {})\n"
         "/restart - restart the reflector (asks for confirmation)\n"
@@ -455,6 +540,7 @@ class AdminBot:
 
     def _set_commands(self) -> None:
         commands = [
+            {"command": "menu", "description": "Button menu"},
             {"command": "status", "description": "Reflector service state"},
             {"command": "logs", "description": "Last reflector log lines"},
             {"command": "restart", "description": "Restart the reflector"},
@@ -486,7 +572,58 @@ class AdminBot:
                 return
             self.on_callback(cb["from"], cb["id"], msg, cb.get("data", ""))
 
-    # ---- commands -------------------------------------------------------
+    # ---- output helpers -------------------------------------------------
+
+    def show(self, chat_id: int, message_id: Optional[int], text: str,
+             buttons: Optional[list] = None) -> Optional[int]:
+        """Edits the menu message in place, or sends a new one."""
+        if message_id is not None:
+            res = self.tg.edit(chat_id, message_id, text, buttons)
+            if res and (res.get("ok") or
+                        "not modified" in res.get("description", "")):
+                return message_id
+            # the message is gone or too old to edit: send a new one
+        res = self.tg.send(chat_id, text, buttons=buttons)
+        if res and res.get("ok"):
+            return res["result"]["message_id"]
+        return None
+
+    def header(self, crumbs: List[str], suffix: str = "") -> str:
+        """'📡 XLX300 admin · Main menu › Service › Status · 18:55:29'"""
+        xml = self.xlx.xml_summary()
+        name = (xml or {}).get("callsign") or "XLX"
+        text = "<b>\U0001F4E1 {} admin</b> \u00b7 {}".format(
+            esc(name), esc(" \u203A ".join(crumbs)))
+        return text + (" \u00b7 " + esc(suffix) if suffix else "")
+
+    @staticmethod
+    def crumbs(back: Optional[str], leaf: str) -> List[str]:
+        return (menu_path(back) if back else []) + [leaf]
+
+    @staticmethod
+    def result_buttons(refresh: Optional[str], back: Optional[str]) -> list:
+        row = []
+        if refresh:
+            row.append((REFRESH, refresh))
+        if back and back in MENUS:
+            row.append((BACK, "m:" + back))
+        return [row] if row else []
+
+    # ---- menus ----------------------------------------------------------
+
+    def render_menu(self, menu_id: str):
+        menu = MENUS[menu_id]
+        rows = [list(r) for r in menu["rows"]]
+        if menu["parent"]:
+            rows.append([(BACK, "m:" + menu["parent"])])
+        return self.header(menu_path(menu_id)), rows
+
+    def show_menu(self, chat_id: int, message_id: Optional[int],
+                  menu_id: str = "main") -> None:
+        text, rows = self.render_menu(menu_id)
+        self.show(chat_id, message_id, text, rows)
+
+    # ---- commands typed in the chat -------------------------------------
 
     def on_text(self, user: dict, chat_id: int, text: str) -> None:
         text = (text or "").strip()
@@ -495,28 +632,80 @@ class AdminBot:
         parts = text.split()
         cmd = parts[0].split("@", 1)[0].lower()
         args = parts[1:]
-        if cmd in ("/start", "/help"):
-            self.reply(chat_id, self.HELP.format(
-                VERSION, self.cfg.logs_default, self.cfg.logs_max))
+        if cmd in ("/start", "/menu"):
+            self.show_menu(chat_id, None, "main")
+        elif cmd == "/help":
+            self.show(chat_id, None, self.HELP.format(
+                VERSION, self.cfg.logs_default, self.cfg.logs_max),
+                [[("\U0001F4CB Open menu", "m:main")]])
         elif cmd == "/status":
-            self.audit.write(user, "status", change=False)
-            self.reply(chat_id, self.render_status())
+            self.run_action(user, chat_id, None, "status", "-", None)
         elif cmd == "/logs":
-            self.cmd_logs(user, chat_id, args)
+            if args and (not args[0].isdigit() or int(args[0]) < 1):
+                self.show(chat_id, None, "Usage: /logs [n], n from 1 to "
+                          "{}".format(self.cfg.logs_max))
+                return
+            self.run_action(user, chat_id, None, "logs",
+                            args[0] if args else "-", None)
         elif cmd == "/restart":
-            self.cmd_restart(user, chat_id)
+            self.run_action(user, chat_id, None, "restart", "-", None)
         else:
-            self.reply(chat_id, "Unknown command. /help lists them.")
+            self.show(chat_id, None, "Unknown command. /menu or /help.")
 
-    def reply(self, chat_id: int, text: str, buttons=None):
-        return self.tg.send(chat_id, text, buttons=buttons)
+    # ---- buttons --------------------------------------------------------
 
-    def render_status(self) -> str:
+    def on_callback(self, user: dict, cb_id: str, msg: dict,
+                    data: str) -> None:
+        self.expire_pending()
+        chat_id = msg.get("chat", {}).get("id", user.get("id"))
+        message_id = msg.get("message_id")
+        kind, _, rest = data.partition(":")
+        if kind == "m":
+            self.tg.answer_callback(cb_id)
+            if rest in MENUS:
+                self.show_menu(chat_id, message_id, rest)
+        elif kind == "a":
+            self.tg.answer_callback(cb_id)
+            fields = (rest.split(":") + ["-", "-", "-"])[:3]
+            back = fields[2] if fields[2] in MENUS else None
+            self.run_action(user, chat_id, message_id, fields[0], fields[1],
+                            back)
+        elif kind in ("rs", "cx"):
+            self.on_confirm(user, cb_id, message_id, kind, rest)
+        else:
+            self.tg.answer_callback(cb_id)
+
+    # ---- actions --------------------------------------------------------
+
+    def run_action(self, user: dict, chat_id: int,
+                   message_id: Optional[int], action: str, arg: str,
+                   back: Optional[str]) -> None:
+        """One place for every action, from a button or a typed command.
+        message_id None = answer with a new message."""
+        if action == "status":
+            self.audit.write(user, "status", change=False)
+            self.show(chat_id, message_id, self.render_status(back),
+                      self.result_buttons("a:status:-:{}".format(back or "-"),
+                                          back or "main"))
+        elif action == "logs":
+            n = int(arg) if arg.isdigit() else self.cfg.logs_default
+            n = max(1, min(n, self.cfg.logs_max))
+            self.audit.write(user, "logs", detail="lines={}".format(n),
+                             change=False)
+            text = self.header(self.crumbs(back, "{} lines".format(n)),
+                               time.strftime("%H:%M:%S")) + "\n" + \
+                self.log_text("Last {} lines of {}".format(
+                    n, self.cfg.service), self.xlx.journal(n))
+            self.show(chat_id, message_id, text, self.result_buttons(
+                "a:logs:{}:{}".format(n, back or "-"), back or "main"))
+        elif action == "restart":
+            self.start_restart(user, chat_id, message_id, back)
+
+    def render_status(self, back: Optional[str] = None) -> str:
         st = self.xlx.unit_state()
         xml = self.xlx.xml_summary()
-        title = (xml or {}).get("callsign") or "XLX"
-        lines = ["<b>\U0001F4E1 {}</b> \u00b7 {}".format(
-            esc(title), time.strftime("%H:%M:%S"))]
+        lines = [self.header(self.crumbs(back, "Status"),
+                             time.strftime("%H:%M:%S"))]
         if "_error" in st:
             lines.append("\u26A0\ufe0f systemctl: " + esc(st["_error"]))
             return "\n".join(lines)
@@ -549,32 +738,20 @@ class AdminBot:
             lines.append("\u26A0\ufe0f Cannot read " + esc(self.cfg.xml_path))
         return "\n".join(lines)
 
-    def cmd_logs(self, user: dict, chat_id: int, args: List[str]) -> None:
-        n = self.cfg.logs_default
-        if args:
-            if not args[0].isdigit() or int(args[0]) < 1:
-                self.reply(chat_id, "Usage: /logs [n], n from 1 to {}".format(
-                    self.cfg.logs_max))
-                return
-            n = min(int(args[0]), self.cfg.logs_max)
-        self.audit.write(user, "logs", detail="lines={}".format(n),
-                         change=False)
-        self.send_log_block(chat_id, "Last {} lines of {}".format(
-            n, self.cfg.service), self.xlx.journal(n))
-
-    def send_log_block(self, chat_id: int, title: str, body: str) -> None:
+    @staticmethod
+    def log_text(title: str, body: str) -> str:
         body = body or "(no lines)"
-        header = "<b>{}</b>\n".format(esc(title))
         budget = TG_MAX_CHARS - len(title) - 20
         if len(body) > budget:
             # keep the newest lines, cut at a line start
             body = body[-budget:]
             body = "\u2026" + body[body.find("\n"):] if "\n" in body else body
-        self.reply(chat_id, header + "<pre>{}</pre>".format(esc(body)))
+        return "<b>{}</b>\n<pre>{}</pre>".format(esc(title), esc(body))
 
     # ---- restart --------------------------------------------------------
 
-    def cmd_restart(self, user: dict, chat_id: int) -> None:
+    def start_restart(self, user: dict, chat_id: int,
+                      message_id: Optional[int], back: Optional[str]) -> None:
         # one pending confirmation per admin
         for nonce, p in list(self.pending.items()):
             if p.user.get("id") == user.get("id"):
@@ -585,18 +762,18 @@ class AdminBot:
             plural(xml["peers"], "link", "links")) if xml else
             "connected stations will be disconnected")
         nonce = secrets.token_hex(8)
-        text = ("\u26A0\ufe0f <b>Restart {}?</b>\n{}.\n"
+        text = ("{}\n\u26A0\ufe0f <b>Restart {}?</b>\n{}.\n"
                 "This button expires in {:.0f} s.".format(
-                    esc(self.cfg.service), esc(impact),
-                    self.cfg.confirm_timeout))
-        buttons = [[{"text": "\u2705 Confirm restart",
-                     "callback_data": "rs:" + nonce},
-                    {"text": "Cancel", "callback_data": "cx:" + nonce}]]
-        res = self.reply(chat_id, text, buttons=buttons)
-        if not res or not res.get("ok"):
+                    self.header(self.crumbs(back, "Restart")),
+                    esc(self.cfg.service),
+                    esc(impact), self.cfg.confirm_timeout))
+        buttons = [[("\u2705 Confirm restart", "rs:" + nonce),
+                    ("Cancel", "cx:" + nonce)]]
+        mid = self.show(chat_id, message_id, text, buttons)
+        if mid is None:
             return
-        self.pending[nonce] = PendingRestart(
-            nonce, user, chat_id, res["result"]["message_id"])
+        self.pending[nonce] = PendingRestart(nonce, user, chat_id, mid,
+                                             back or "main")
         self.audit.write(user, "restart_requested", detail=impact)
 
     def expire_pending(self) -> None:
@@ -606,43 +783,43 @@ class AdminBot:
                 del self.pending[nonce]
                 self.tg.edit(p.chat_id, p.message_id,
                              "\u231B Restart not confirmed in time, "
-                             "nothing was done.")
+                             "nothing was done.",
+                             self.result_buttons(None, p.back))
                 self.audit.write(p.user, "restart_expired")
 
-    def on_callback(self, user: dict, cb_id: str, msg: dict,
-                    data: str) -> None:
-        self.expire_pending()
-        kind, _, nonce = data.partition(":")
+    def on_confirm(self, user: dict, cb_id: str, message_id: Optional[int],
+                   kind: str, nonce: str) -> None:
         p = self.pending.get(nonce)
         if (p is None or p.user.get("id") != user.get("id") or
-                p.message_id != msg.get("message_id")):
+                p.message_id != message_id):
             self.tg.answer_callback(cb_id, "This button is no longer valid")
             return
         del self.pending[nonce]
         if kind == "cx":
             self.tg.answer_callback(cb_id, "Cancelled")
             self.tg.edit(p.chat_id, p.message_id,
-                         "Restart cancelled, nothing was done.")
+                         "Restart cancelled, nothing was done.",
+                         self.result_buttons(None, p.back))
             self.audit.write(user, "restart_cancelled")
-            return
-        if kind != "rs":
-            self.tg.answer_callback(cb_id)
             return
         self.tg.answer_callback(cb_id, "Restarting\u2026")
         self.tg.edit(p.chat_id, p.message_id,
                      "\U0001F504 Restarting {}\u2026".format(
                          esc(self.cfg.service)))
         self.audit.write(user, "restart_confirmed")
-        self.do_restart(user, p.chat_id, p.message_id)
+        self.do_restart(user, p.chat_id, p.message_id, p.back)
 
-    def do_restart(self, user: dict, chat_id: int, message_id: int) -> None:
+    def do_restart(self, user: dict, chat_id: int, message_id: int,
+                   back: Optional[str] = None) -> None:
+        done_buttons = self.result_buttons(None, back)
         before = self.xlx.unit_state()
         asked = time.time()
         if self.cfg.dry_run:
             self.tg.edit(chat_id, message_id,
                          "[dry-run] Would write {} and wait for {} to "
                          "restart.".format(esc(self.cfg.request_file),
-                                           esc(self.cfg.service)))
+                                           esc(self.cfg.service)),
+                         done_buttons)
             self.audit.write(user, "restart_result", "dry-run")
             return
         try:
@@ -650,7 +827,7 @@ class AdminBot:
         except OSError as exc:
             self.tg.edit(chat_id, message_id,
                          "\u274C Cannot write the restart request: "
-                         "{}".format(esc(exc)))
+                         "{}".format(esc(exc)), done_buttons)
             self.audit.write(user, "restart_result", "failed",
                              "request file: {}".format(exc))
             return
@@ -671,13 +848,14 @@ class AdminBot:
             text = ("\u274C No restart seen within {:.0f} s. Is "
                     "xlx_admin_restart.path enabled?".format(
                         self.cfg.restart_wait))
-        self.tg.edit(chat_id, message_id, text)
+        self.tg.edit(chat_id, message_id, text, done_buttons)
         self.audit.write(user, "restart_result", result,
                          "pid {} -> {}".format(before.get("MainPID", "?"),
                                                after.get("MainPID", "?")))
         if result != "ok" and log_tail:
-            self.send_log_block(chat_id, "Log since the request",
-                                "\n".join(log_tail.splitlines()[-25:]))
+            self.show(chat_id, None, self.log_text(
+                "Log since the request",
+                "\n".join(log_tail.splitlines()[-25:])))
 
     def wait_restart(self, before: Dict[str, str]):
         """Waits for a new activation of the unit (new monotonic stamp)."""
@@ -704,18 +882,20 @@ class AdminBot:
 
     def run_console(self) -> None:
         admin = {"id": self.cfg.admins[0], "username": "dry-run"}
-        print("Dry-run: type commands as admin {} (/help, /status, "
-              "/logs 5, /restart), Ctrl-D to quit.".format(admin["id"]),
-              flush=True)
+        print("Dry-run as admin {}: type /menu, /status, /logs 5, /restart; "
+              "press a button by typing its number. Ctrl-D quits."
+              .format(admin["id"]), flush=True)
         for line in sys.stdin:
             line = line.strip()
             if self.stop:
                 break
-            if line.lower() in ("confirm", "cancel") and self.pending:
-                nonce = next(iter(self.pending))
-                kind = "rs" if line.lower() == "confirm" else "cx"
-                self.on_callback(admin, "0", {"message_id": 1},
-                                 "{}:{}".format(kind, nonce))
+            buttons = getattr(self.tg, "buttons", [])
+            if line.isdigit() and 1 <= int(line) <= len(buttons):
+                mid, label, data = buttons[int(line) - 1]
+                print("> pressed: {}".format(label), flush=True)
+                msg = {"message_id": mid,
+                       "chat": {"id": admin["id"], "type": "private"}}
+                self.on_callback(admin, "0", msg, data)
             else:
                 self.on_text(admin, admin["id"], line)
 

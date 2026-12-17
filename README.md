@@ -10,10 +10,27 @@ bot token, service and folders.
 
 Only the Python standard library is used.
 
-## Commands
+## Menu and commands
+
+Send `/menu` (or `/start`) to get a button menu, like the menus of @BotFather. It is
+a single message that is edited in place as you move through it, with a **Back**
+button on every submenu:
+
+```
+📡 XLX300 admin · Main menu
+[ 📊 Status ]
+[ ⚙️ Service ] [ 📜 Logs ]
+
+Service  → [ 📊 Status ] [ 🔄 Restart ]   [ ⬅️ Back ]
+Logs     → [ 10 lines ] [ 20 lines ] [ 50 lines ]   [ ⬅️ Back ]
+Status / logs screens → [ 🔁 Refresh ] [ ⬅️ Back ]
+```
+
+The same actions can be typed as commands:
 
 | Command | What it does |
 | --- | --- |
+| `/menu` | Button menu |
 | `/status` | State of `xlxd.service` (active, PID, uptime, automatic restarts), xlxd version, number of nodes and links |
 | `/logs [n]` | Last `n` lines of the xlxd journal (default 20, max 50) |
 | `/restart` | Restarts `xlxd.service` after a **Confirm restart** button |
@@ -110,14 +127,15 @@ cp /opt/xlx_admin_bot/systemd/xlx_admin_bot.logrotate /etc/logrotate.d/xlx_admin
 ### 3. Try it without Telegram
 
 `--dry-run` reads commands from the keyboard as the first admin id and prints the
-answers. `/status` and `/logs` are real; the restart is only simulated. This runs it as
+answers, with the buttons numbered: type a number to press a button. `/status` and `/logs` are real; the restart is only simulated. This runs it as
 `xlxadmin` with the same groups as the service, so permission problems show up here:
 
 ```bash
 systemd-run --pty --quiet --uid=xlxadmin -p SupplementaryGroups=systemd-journal -p EnvironmentFile=/etc/xlx_admin_bot.env /usr/bin/python3 /opt/xlx_admin_bot/xlx_admin_bot.py --dry-run
 ```
 
-Type `/status`, `/logs 5`, `/restart` and then `confirm` or `cancel`. Ctrl-D quits.
+Type `/menu` and then the numbers of the buttons, or `/status`, `/logs 5`, `/restart`.
+Ctrl-D quits.
 
 ### 4. Services
 
@@ -191,6 +209,13 @@ Actions: `status`, `logs`, `restart_requested`, `restart_confirmed`, `restart_ca
 - **`URLError` warnings**: the server could not reach `api.telegram.org`; the bot keeps
   retrying. The error text is not logged on purpose, because the request URL contains
   the token.
+
+## Adding menus
+
+Menus are declared in `MENUS` in `xlx_admin_bot.py`: each entry has a title, a parent
+(for the Back button) and rows of `(label, data)` buttons. `m:<menu>` opens a submenu and
+`a:<action>:<arg>:<menu to go back to>` runs an action, handled in
+`AdminBot.run_action()`. Button data is limited by Telegram to 64 bytes.
 
 ## Roadmap
 
