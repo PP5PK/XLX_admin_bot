@@ -1,0 +1,10 @@
+# Runs as root. The only thing it can do is restart xlxd.service: the
+# content of the request file is never read.
+[Unit]
+Description=Restart xlxd.service on request of xlx_admin_bot
+
+[Service]
+Type=oneshot
+# Remove the request first, otherwise the path unit would trigger again
+ExecStartPre=/usr/bin/rm -f /run/xlx_admin_bot/restart.request
+ExecStart=/usr/bin/systemctl restart xlxd.service

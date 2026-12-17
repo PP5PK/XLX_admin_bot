@@ -1,0 +1,7 @@
+# Local configuration with secrets
+.env
+*.env
+
+# Python
+__pycache__/
+*.pyc

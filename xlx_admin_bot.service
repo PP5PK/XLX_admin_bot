@@ -1,0 +1,36 @@
+[Unit]
+Description=XLX reflector Telegram admin bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xlxadmin
+Group=xlxadmin
+# Read access to the journal for /logs
+SupplementaryGroups=systemd-journal
+EnvironmentFile=/etc/xlx_admin_bot.env
+ExecStart=/usr/bin/python3 /opt/xlx_admin_bot/xlx_admin_bot.py
+Restart=on-failure
+RestartSec=5
+# /var/lib/xlx_admin_bot: Telegram update offset
+StateDirectory=xlx_admin_bot
+# /run/xlx_admin_bot: restart request file watched by xlx_admin_restart.path
+RuntimeDirectory=xlx_admin_bot
+RuntimeDirectoryPreserve=yes
+# Audit log, created by the installation with owner xlxadmin
+ReadWritePaths=-/var/log/xlx_admin_bot.log
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
