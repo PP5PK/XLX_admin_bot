@@ -9,7 +9,8 @@ file itself with xlx_ini.py, so the allow-list of editable keys and the
 validation are enforced here, as root.
 
 Operations
-  set      SECTION.KEY = value      (editable keys only, validated)
+  set      SECTION.KEY = value      (editable keys only, validated; the
+                                    list is /etc/xlx_admin_bot.keys)
   default  comment SECTION.KEY out  (xlxd falls back to main.h)
   undo     restore the newest backup made by this helper
 
@@ -189,12 +190,19 @@ def prune(folder: str) -> None:
 # Operations
 # --------------------------------------------------------------------------
 
-def apply(req: dict, ini_path: str, backup_folder: str) -> dict:
+def apply(req: dict, ini_path: str, backup_folder: str,
+          policy_path: str = xlx_ini.POLICY_PATH) -> dict:
     op = str(req.get("op", ""))
     base = str(req.get("base", ""))
     with open(ini_path, "rb") as fh:
         data = fh.read()
     old_mtime = os.stat(ini_path).st_mtime
+    try:
+        policy = xlx_ini.read_policy(policy_path)
+    except xlx_ini.PolicyError as exc:
+        raise ApplyError(str(exc))
+    editable = (xlx_ini.default_editable() if policy is None
+                else policy - xlx_ini.HARD_LOCKED)
     if xlx_ini.sha256(data) != base:
         raise ApplyError("xlxd.ini changed on the server after the preview; "
                          "nothing was written, open the key again")
@@ -206,7 +214,7 @@ def apply(req: dict, ini_path: str, backup_folder: str) -> dict:
         try:
             key, text, _old, _new = xlx_ini.plan_change(
                 before, str(req.get("section", "")), str(req.get("key", "")),
-                op, str(req.get("value", "")))
+                op, str(req.get("value", "")), editable)
         except xlx_ini.ChangeError as exc:
             raise ApplyError(str(exc))
         backup = make_backup(backup_folder, data)
@@ -222,7 +230,7 @@ def apply(req: dict, ini_path: str, backup_folder: str) -> dict:
         changed = xlx_ini.diff_values(before, after)
         if not changed:
             raise ApplyError("the backup has the same values as xlxd.ini")
-        locked = [k.name for k, _o, _n in changed if not k.editable]
+        locked = [k.name for k, _o, _n in changed if k.id not in editable]
         if locked:
             raise ApplyError("xlxd.ini was edited outside the bot since that "
                              "backup ({}); restore it by hand".format(
@@ -259,12 +267,13 @@ def main() -> int:
     ap.add_argument("--result", default=RESULT_FILE)
     ap.add_argument("--ini", default=xlx_ini.INI_PATH)
     ap.add_argument("--backups", default=BACKUP_DIR)
+    ap.add_argument("--policy", default=xlx_ini.POLICY_PATH)
     args = ap.parse_args()
 
     req = {}
     try:
         req = read_request(args.request)
-        result = apply(req, args.ini, args.backups)
+        result = apply(req, args.ini, args.backups, args.policy)
         log("applied {} for user {}: {}".format(
             result["op"], req.get("user"),
             "; ".join("{} {} -> {}".format(*c) for c in result["changes"])))

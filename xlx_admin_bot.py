@@ -55,7 +55,7 @@ from typing import Dict, List, Optional
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import xlx_ini  # noqa: E402
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 log = logging.getLogger("xlx_admin_bot")
 
@@ -128,6 +128,7 @@ class Config:
     logs_default: int
     logs_max: int
     ini_path: str
+    policy_path: str
     apply_request: str
     apply_result: str
     backup_dir: str
@@ -176,6 +177,8 @@ class Config:
             logs_max=int(get("ADMIN_LOGS_MAX", "50")),
             # Read-only here; the root helper always writes /xlxd/xlxd.ini
             ini_path=get("XLX_INI_PATH", xlx_ini.INI_PATH),
+            # Read-only here too; the helper always reads the default path
+            policy_path=get("XLX_POLICY_PATH", xlx_ini.POLICY_PATH),
             apply_request=get("ADMIN_APPLY_REQUEST",
                               "/run/xlx_admin_bot/apply.request"),
             apply_result=get("ADMIN_APPLY_RESULT",
@@ -708,7 +711,8 @@ class AdminBot:
                              for n in names[i:i + 3]])
             rows.append([("\u21A9\ufe0f Undo last change", "c:u")])
             text += ("\n{}\n{} editable \u00b7 {} read-only from Telegram"
-                     .format(esc(self.cfg.ini_path), EDIT, LOCK))
+                     .format(esc(self.cfg.ini_path), EDIT, LOCK) +
+                     self.policy_warning())
         if menu["parent"]:
             rows.append([(BACK, "m:" + menu["parent"])])
         return text, rows
@@ -870,6 +874,20 @@ class AdminBot:
         except OSError as exc:
             return None, "Cannot read {}: {}".format(self.cfg.ini_path, exc)
 
+    def editable(self) -> set:
+        """Editable key ids now (re-read every time, so xlx_admin_keys
+        changes need no restart). Unsafe policy file = nothing editable."""
+        return xlx_ini.editable_ids(self.cfg.policy_path,
+                                    check_owner=not self.cfg.dry_run)
+
+    def policy_warning(self) -> str:
+        try:
+            xlx_ini.read_policy(self.cfg.policy_path,
+                                check_owner=not self.cfg.dry_run)
+        except xlx_ini.PolicyError as exc:
+            return "\n\u26A0\ufe0f Everything is read-only: " + esc(exc)
+        return ""
+
     def on_config_button(self, user: dict, chat_id: int,
                          message_id: Optional[int], rest: str) -> None:
         parts = rest.split(":")
@@ -894,7 +912,7 @@ class AdminBot:
                                 parts[3])
         elif op == "d":
             self.preview_change(user, chat_id, message_id, key, "default")
-        elif op == "i" and key.editable:
+        elif op == "i" and key.id in self.editable():
             self.ask_value(user, chat_id, message_id, key)
         else:
             self.show_key(chat_id, message_id, key)
@@ -908,6 +926,7 @@ class AdminBot:
                       self.back_row("m:config"))
             return
         rows, row = [], []
+        editable = self.editable()
         for key in xlx_ini.keys_of(section):
             value = ini.value(key)
             text = esc(xlx_ini.shown(key, ini.effective(key)
@@ -917,9 +936,10 @@ class AdminBot:
                 key.kind != xlx_ini.APIKEY else ""
             bad = " \u26A0\ufe0f" if ini.bad_lines(key) else ""
             lines.append("{} <code>{}</code> = <b>{}</b>{}{}".format(
-                EDIT if key.editable else LOCK, esc(key.name), text, note,
+                EDIT if key.id in editable else LOCK, esc(key.name), text,
+                note,
                 bad))
-            row.append(("{} {}".format(EDIT if key.editable else LOCK,
+            row.append(("{} {}".format(EDIT if key.id in editable else LOCK,
                                        key.name),
                         "c:k:{}:{}".format(section, key.name)))
             if len(row) == 2:
@@ -967,8 +987,10 @@ class AdminBot:
             "live, within 3 min, no restart" if key.live
             else "<b>needs a restart</b> of xlxd"))
         rows = []
-        if not key.editable:
-            lines.append("\n{} Read-only from Telegram.".format(LOCK))
+        if key.id not in self.editable():
+            lines.append("\n{} Read-only from Telegram{}.".format(
+                LOCK, " (always)" if key.id in xlx_ini.HARD_LOCKED else
+                ", see xlx_admin_keys on the server"))
         else:
             base = "{}:{}".format(key.section, key.name)
             if key.kind == xlx_ini.INT and (key.vmin, key.vmax) == (0, 1):
@@ -1055,10 +1077,10 @@ class AdminBot:
             return
         try:
             key, new_text, old, new = xlx_ini.plan_change(
-                ini, key.section, key.name, op, value)
+                ini, key.section, key.name, op, value, self.editable())
         except xlx_ini.ChangeError as exc:
             rows = []
-            if op == "set" and key.editable and not (
+            if op == "set" and key.id in self.editable() and not (
                     key.kind == xlx_ini.MODULE or
                     (key.kind == xlx_ini.INT and
                      (key.vmin, key.vmax) == (0, 1))):
@@ -1152,7 +1174,8 @@ class AdminBot:
             lines.append("<code>{}</code>: {} \u2192 <b>{}</b>{}".format(
                 esc(k.id), esc(o), esc(n),
                 "" if k.live else " (restart)"))
-        locked = [k.name for k, _o, _n in changes if not k.editable]
+        editable = self.editable()
+        locked = [k.name for k, _o, _n in changes if k.id not in editable]
         if locked:
             lines.append("\u274C {} changed outside the bot since then; "
                          "undo is refused, restore by hand.".format(

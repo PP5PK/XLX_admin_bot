@@ -66,6 +66,8 @@ restart**:
 - **Undo last change** restores the backup made before the newest change, after showing
   what it will change. Repeating it walks further back.
 
+Built-in list (used until you change it with `xlx_admin_keys`, see below):
+
 | Section | Editable | Read-only |
 | --- | --- | --- |
 | `[Reflector]` | `CALLSIGN` (restart), `TRANSCODER_HOST` (live) | `LISTEN_IP` |
@@ -77,6 +79,46 @@ restart**:
 | `[JSON]` | | `ENABLE`, `BIND_IP`, `APIKEY` (never shown, only "set" / "not set") |
 | `[Gain]` | the four gains (live) | |
 | `[Files]` | | all paths |
+
+## Choosing the editable keys
+
+Which keys can be changed from Telegram is kept in `/etc/xlx_admin_bot.keys`, outside the
+code, and edited on the server with `xlx_admin_keys` (as root):
+
+```
+xlx_admin_keys
+```
+
+It shows every key with a number, its state, whether it applies live or needs a
+restart, and the value in use:
+
+```
+[Reflector]
+  1 ✏️  editable REFLECTOR.CALLSIGN                 restart  XLX300
+  2 🔒 locked   REFLECTOR.LISTEN_IP                restart  0.0.0.0
+  3 ✏️  editable REFLECTOR.TRANSCODER_HOST          live     127.0.0.1
+...
+Number to switch, Enter to quit:
+```
+
+Type a number to switch that key between ✏️ editable and 🔒 locked (changes are marked
+`*`), `s` to review and save, Enter to quit. ⛔ keys (`JSON.APIKEY` and the `[Files]`
+paths) can never be made editable. The bot and the root helper read the file every time,
+so no restart is needed.
+
+The same can be done without the menu:
+
+| Command | What it does |
+| --- | --- |
+| `xlx_admin_keys list` | Table of all keys |
+| `xlx_admin_keys allow DSCP_VALUE PORTS.YSF_PORT` | Make keys editable |
+| `xlx_admin_keys deny REFLECTOR.CALLSIGN` | Make keys read-only |
+| `xlx_admin_keys reset` | Back to the built-in list |
+
+A key name alone works when it is unique; `AUTOLINK_MODULE` exists in `[YSF]` and
+`[IMRS]`, so it needs the section. Until the file exists the built-in list applies. The
+file must belong to root and be writable only by root: otherwise every key is read-only
+(the bot says so in the Configuration menu).
 
 The key table, validation rules and live/restart flags follow `src/cconfig.cpp` of
 xlxd 2.7.2 and live in `xlx_ini.py`. The defaults shown are the upstream `main.h` ones; a
@@ -212,6 +254,12 @@ install -d -m 750 -o root -g xlxadmin /var/backups/xlx_admin_bot
 Keep `/opt/xlx_admin_bot` owned by root and not writable by `xlxadmin`: the root helper
 runs code from it.
 
+Install the `xlx_admin_keys` command:
+
+```bash
+ln -sf /opt/xlx_admin_bot/xlx_admin_keys.py /usr/local/sbin/xlx_admin_keys
+```
+
 ### 5. Services
 
 ```bash
@@ -236,6 +284,10 @@ systemctl restart xlx_admin_bot
 
 If a unit file changed in the update, copy it again and run `systemctl daemon-reload`
 before the restart. New settings are documented in `xlx_admin_bot.env.example`.
+
+**From 0.3 to 0.4 (xlx_admin_keys)**: after the pull, install the command with
+`ln -sf /opt/xlx_admin_bot/xlx_admin_keys.py /usr/local/sbin/xlx_admin_keys` and restart
+the bot. Nothing changes until you save a list with `xlx_admin_keys`.
 
 **From 0.2 to 0.3 (xlxd.ini editor)**: run step 4, then copy and enable the new path unit:
 
@@ -308,6 +360,8 @@ the old and new value and the backup file.
   see `journalctl -u xlx_admin_apply.service`.
 - **"xlxd.ini changed on the server after the preview"**: someone edited the file between
   the preview and **Confirm**; open the key again.
+- **"Everything is read-only"** in Configuration: `/etc/xlx_admin_bot.keys` must be
+  `root:root`, mode 644.
 - **"No change made by the bot to undo"**: Undo only restores backups made by the bot.
 - **`URLError` warnings**: the server could not reach `api.telegram.org`; the bot keeps
   retrying. The error text is not logged on purpose, because the request URL contains
@@ -319,8 +373,8 @@ Menus are declared in `MENUS` in `xlx_admin_bot.py`: each entry has a title, a p
 (for the Back button) and rows of `(label, data)` buttons. `m:<menu>` opens a submenu and
 `a:<action>:<arg>:<menu to go back to>` runs an action, handled in
 `AdminBot.run_action()`. The Configuration screens are built from `xlx_ini.KEYS`
-(`c:` buttons, see the comment above `MENUS`). Button data is limited by Telegram to
-64 bytes.
+(`c:` buttons, see the comment above `MENUS`); which keys are editable comes from
+`/etc/xlx_admin_bot.keys`. Button data is limited by Telegram to 64 bytes.
 
 ## Roadmap
 

@@ -1,9 +1,14 @@
 """
 xlx_ini.py - Reads, validates and edits the xlxd 2.7.2 xlxd.ini.
 
-Shared by the bot (preview, menus) and by the root helper xlx_admin_apply.py
+Shared by the bot (preview, menus), by the root helper xlx_admin_apply.py
 (which recomputes every change itself and is the one that enforces the list
-of editable keys).
+of editable keys) and by xlx_admin_keys.py (which edits that list).
+
+Which keys can be changed from Telegram is a policy, kept outside the code in
+POLICY_PATH (/etc/xlx_admin_bot.keys, one SECTION.KEY per line, owned by
+root). Without that file the "editable" flags of KEYS below are used. Keys in
+HARD_LOCKED can never be made editable.
 
 The key table, the validation rules and the parsing follow src/cconfig.cpp
 of xlxd 2.7.2:
@@ -23,11 +28,13 @@ Only the Python standard library is used.
 
 import hashlib
 import ipaddress
+import os
 import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 INI_PATH = "/xlxd/xlxd.ini"
+POLICY_PATH = "/etc/xlx_admin_bot.keys"
 RELOAD_SECONDS = 180
 
 # kinds, as in cconfig.cpp
@@ -48,7 +55,7 @@ class Key:
     default: str        # main.h default as text ("" = none)
     vmin: float = 0
     vmax: float = 0
-    editable: bool = False
+    editable: bool = False  # built-in policy, used when POLICY_PATH is missing
     help: str = ""
 
     @property
@@ -61,8 +68,8 @@ def _port(name: str, default: int, help_text: str = "UDP port") -> Key:
                help=help_text)
 
 
-# Order = order of the stock xlxd.ini. editable=True is the allow-list of
-# keys that can be changed from Telegram; the root helper enforces it.
+# Order = order of the stock xlxd.ini. editable=True is the built-in
+# allow-list, used when POLICY_PATH does not exist.
 KEYS: List[Key] = [
     Key("Reflector", "CALLSIGN", CALLSIGN, False, "", editable=True,
         help="Reflector callsign, XLX followed by 3 letters or digits."),
@@ -143,6 +150,84 @@ for _k in KEYS:
 
 # Keys that must not be reset to the default (xlxd will not start without)
 NO_DEFAULT = {"REFLECTOR.CALLSIGN"}
+
+# Never editable from Telegram, whatever POLICY_PATH says: the JSON key is a
+# secret, and a wrong path makes xlxd read or write somewhere unexpected.
+HARD_LOCKED = {"JSON.APIKEY"} | {k.id for k in KEYS if k.section == "Files"}
+
+
+# --------------------------------------------------------------------------
+# Policy: which keys can be changed from Telegram
+# --------------------------------------------------------------------------
+
+class PolicyError(Exception):
+    pass
+
+
+def default_editable() -> set:
+    return {k.id for k in KEYS if k.editable and k.id not in HARD_LOCKED}
+
+
+def parse_policy(text: str):
+    """(set of key ids, list of unknown or locked entries)."""
+    ids, bad = set(), []
+    for line in text.splitlines():
+        item = line.split("#", 1)[0].strip().upper()
+        if not item:
+            continue
+        if item in KEY_BY_ID and item not in HARD_LOCKED:
+            ids.add(item)
+        else:
+            bad.append(item)
+    return ids, bad
+
+
+def read_policy(path: str = POLICY_PATH, check_owner: bool = True):
+    """Set of editable key ids; None when the file does not exist (the
+    built-in list applies). The file must belong to root and must not be
+    writable by anyone else, otherwise PolicyError."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PolicyError("cannot read {}: {}".format(path, exc))
+    try:
+        st = os.fstat(fd)
+        if check_owner and (st.st_uid != 0 or st.st_mode & 0o022):
+            raise PolicyError("{} must belong to root and be writable only "
+                              "by root".format(path))
+        data = os.read(fd, 65536)
+    finally:
+        os.close(fd)
+    return parse_policy(data.decode("utf-8", errors="replace"))[0]
+
+
+def editable_ids(path: str = POLICY_PATH, check_owner: bool = True) -> set:
+    """Editable key ids now. An unsafe policy file locks everything."""
+    try:
+        policy = read_policy(path, check_owner)
+    except PolicyError:
+        return set()
+    return default_editable() if policy is None else policy - HARD_LOCKED
+
+
+def render_policy(ids: set) -> str:
+    """Policy file text, in the order of KEYS, grouped by section."""
+    out = ["# xlx_admin_bot: keys of /xlxd/xlxd.ini that can be changed from",
+           "# Telegram, one SECTION.KEY per line. Edit with xlx_admin_keys.",
+           "# Keys not listed are read-only. JSON.APIKEY and the [Files] paths",
+           "# can never be made editable."]
+    section = None
+    for k in KEYS:
+        if k.id not in ids or k.id in HARD_LOCKED:
+            continue
+        if k.section != section:
+            section = k.section
+            out.append("")
+            out.append("# [{}]".format(section))
+        out.append(k.id)
+    return "\n".join(out) + "\n"
 
 
 def find_key(section: str, name: str) -> Optional[Key]:
@@ -418,14 +503,17 @@ class ChangeError(Exception):
 
 
 def plan_change(ini: IniFile, section: str, name: str, op: str,
-                value: str = "") -> Tuple[Key, str, Optional[str],
-                                          Optional[str]]:
+                value: str = "", editable: Optional[set] = None
+                ) -> Tuple[Key, str, Optional[str], Optional[str]]:
     """Returns (key, new file text, old value, new value) for op "set" or
-    "default". Values are None for "not in the file". Raises ChangeError."""
+    "default". Values are None for "not in the file". editable = set of
+    editable key ids (None = read POLICY_PATH). Raises ChangeError."""
     key = find_key(section, name)
     if key is None:
         raise ChangeError("unknown key {}.{}".format(section, name))
-    if not key.editable:
+    if editable is None:
+        editable = editable_ids()
+    if key.id not in editable or key.id in HARD_LOCKED:
         raise ChangeError("{} is read-only from Telegram".format(key.name))
     old = ini.value(key)
     if op == "set":
