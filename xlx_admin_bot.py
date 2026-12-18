@@ -63,7 +63,7 @@ import xlx_ini  # noqa: E402
 import xlx_lists  # noqa: E402
 import xlx_apt  # noqa: E402
 
-VERSION = "0.7.5"
+VERSION = "0.7.6"
 
 log = logging.getLogger("xlx_admin_bot")
 

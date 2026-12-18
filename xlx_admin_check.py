@@ -193,6 +193,23 @@ def check_clone(r, fetch):
                 r.info(line)
         else:
             r.ok("clone owned by root, not writable by others")
+    # real configuration (token) must never sit in the clone: .gitignore
+    # hides such files from git status
+    secrets_found = []
+    for root, dirs, files in os.walk(CLONE):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for name in files:
+            if (name == ".env" or name.endswith(".env") or ".env." in name) \
+                    and not name.endswith(".env.example"):
+                secrets_found.append(os.path.join(root, name))
+    if secrets_found:
+        for path in secrets_found:
+            r.bad("configuration file inside the clone (may hold the "
+                  "token): {}".format(path),
+                  "compare it with {} and delete it: rm {}".format(
+                      ENV_FILE, path))
+    else:
+        r.ok("no .env file with secrets inside the clone")
     return version
 
 
@@ -291,13 +308,34 @@ def check_config(r):
         try:
             with open(os.path.join(CLONE, "xlx_admin_bot.env.example"),
                       encoding="utf-8") as fh:
-                known = set(re.findall(r"^#?([A-Z][A-Z0-9_]+)=", fh.read(),
-                                       re.M))
-            unknown = sorted(k for k in values if k not in known)
+                example = fh.read()
+            # NAME -> default, from "NAME=x" or "#NAME=x" in the example
+            defaults = {}
+            for m in re.finditer(r"^#?([A-Z][A-Z0-9_]+)=(.*)$", example,
+                                 re.M):
+                defaults.setdefault(m.group(1), m.group(2).strip())
+            unknown = sorted(k for k in values if k not in defaults)
             if unknown:
                 r.warning("settings not known by this version: " +
                           ", ".join(unknown), "check the spelling in " +
                           ENV_FILE)
+            set_here = [k for k in defaults if k in values]
+            missing = [k for k in defaults if k not in values]
+            r.ok("{} setting(s) set in {}, {} using the default".format(
+                len(set_here), ENV_FILE, len(missing)))
+            if missing:
+                r.info("not in {} (default in use, from "
+                       "xlx_admin_bot.env.example):".format(ENV_FILE))
+                for k in missing:
+                    r.info("  {} = {}".format(
+                        k, defaults[k] if defaults[k] else "(empty)"))
+            changed = [k for k in set_here if values[k] != defaults[k] and
+                       k not in ("TG_TOKEN", "TG_ADMIN_IDS")]
+            if changed:
+                r.info("set to a value other than the default:")
+                for k in changed:
+                    r.info("  {} = {}  (default {})".format(
+                        k, values[k], defaults[k] or "empty"))
         except OSError:
             pass
     check_mode(r, AUDIT_LOG, BOT_USER, BOT_USER, 0o640,

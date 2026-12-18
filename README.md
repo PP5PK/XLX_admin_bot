@@ -457,13 +457,16 @@ The `.service` units next to the `.path` ones (`xlx_admin_restart`, `xlx_admin_a
 `xlx_admin_check` (as root) checks everything this README installs and changes nothing:
 
 - the clone: version, commit, local changes, new commits on GitHub (`--no-fetch` skips
-  this), owned by root and not writable by others;
+  this), owned by root and not writable by others, and no real `.env` file inside it
+  (`.gitignore` hides those from `git status`; a token must only be in `/etc`);
 - every unit file: installed, identical to the clone, `daemon-reload` done, the `.path`
   units and the bot enabled and active, the last run of the root units;
 - the running bot: same version as the clone (else it needs a restart), runs as
   `xlxadmin`;
-- `/etc/xlx_admin_bot.env` (600, token and admin ids set, unknown setting names), the
-  audit log, the logrotate rule, the two command links, `/etc/xlx_admin_bot.keys`;
+- `/etc/xlx_admin_bot.env` (600, token and admin ids set, unknown setting names) compared
+  with `xlx_admin_bot.env.example`: the settings not in your file (their default is in
+  use, shown) and the ones set to something other than the default; the audit log, the
+  logrotate rule, the two command links, `/etc/xlx_admin_bot.keys`;
 - `/xlxd/xlxd.ini` (root:xlxadmin 640), the four lists at the paths named in `xlxd.ini`
   (allowed place, readable, ending with a newline) and the backup folder.
 
@@ -483,6 +486,8 @@ xlx_admin_check
 a link, a permission), with the command for each. New settings are documented in
 `xlx_admin_bot.env.example`. Version notes, newest first:
 
+- **0.7.6** – `xlx_admin_check` compares your `.env` with the example and looks for
+  `.env` files inside the clone. Nothing to install.
 - **0.7.5** – README reviewed; env example completed. Nothing to install.
 - **0.7.4** – `[Files]` paths can be allowed with `xlx_admin_keys` (locked by default);
   the lists follow the paths in `xlxd.ini`. Nothing to install.
