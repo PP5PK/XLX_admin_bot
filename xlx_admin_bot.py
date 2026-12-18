@@ -58,7 +58,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import xlx_ini  # noqa: E402
 import xlx_lists  # noqa: E402
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 
 log = logging.getLogger("xlx_admin_bot")
 
@@ -452,9 +452,9 @@ class ConsoleTelegram:
 #   l:s:<list>:<e|r>:<page>          pick the entry to edit / remove
 #   l:e:<list>:<n> / l:r:<list>:<n>  edit (typed) / remove entry n
 #   l:u:<list>                       undo the last change of a list
-#   l:o:terminal:<option>            type a terminal option value
-#   l:q:terminal:<option>:<value>    set a terminal option from a button
-#   l:x:terminal:<option>            remove a terminal option (default)
+#   l:p:terminal:<setup|address|modules>  set the terminal pair / one value
+#   l:q:terminal:<value>             answer the current terminal step
+#   l:x:terminal                     remove both terminal options
 #   y:<nonce> / n:<nonce>            confirm / cancel a pending action
 # A "Back" button to the parent is added to every static menu.
 MENUS: Dict[str, dict] = {
@@ -550,7 +550,9 @@ class AwaitInput:
     list_name: str = ""
     index: int = -1
     expected: str = ""
-    option: str = ""        # terminal option (address, modules)
+    option: str = ""        # terminal step being asked: address, modules
+    mode: str = ""          # terminal flow: setup, address, modules
+    pair_address: str = ""  # address typed in step 1 of "setup"
 
     @property
     def back(self) -> str:
@@ -815,8 +817,9 @@ class AdminBot:
             self.on_confirm(user, cb_id, message_id, kind, rest)
             return
         self.tg.answer_callback(cb_id)
-        # Any other button ends a pending "type a value"
-        self.awaiting.pop(user.get("id"), None)
+        # Any other button ends a pending "type a value" (a terminal step
+        # button answers it, see on_list_button)
+        waiting = self.awaiting.pop(user.get("id"), None)
         if kind == "m":
             if rest in MENUS:
                 self.show_menu(chat_id, message_id, rest)
@@ -828,7 +831,7 @@ class AdminBot:
         elif kind == "c":
             self.on_config_button(user, chat_id, message_id, rest)
         elif kind == "l":
-            self.on_list_button(user, chat_id, message_id, rest)
+            self.on_list_button(user, chat_id, message_id, rest, waiting)
 
     # ---- actions --------------------------------------------------------
 
@@ -1084,8 +1087,7 @@ class AdminBot:
         if w.option:
             self.tg.edit(w.chat_id, w.message_id,
                          "{} Value received.".format(EDIT))
-            self.preview_list_change(user, chat_id, None, w.list_name, "set",
-                                     text, option=w.option)
+            self.terminal_value(user, chat_id, None, w, text)
             return
         if w.list_name:
             self.tg.edit(w.chat_id, w.message_id,
@@ -1262,7 +1264,7 @@ class AdminBot:
         request = {"id": req_id, "user": user.get("id"), "op": data["op"],
                    "base": data["base"]}
         for name in ("section", "key", "value", "backup", "list", "index",
-                     "expected", "option"):
+                     "expected"):
             if name in data:
                 request[name] = data[name]
         done = self.back_row(p.back)
@@ -1413,7 +1415,8 @@ class AdminBot:
         return crumbs + ([leaf] if leaf else [])
 
     def on_list_button(self, user: dict, chat_id: int,
-                       message_id: Optional[int], rest: str) -> None:
+                       message_id: Optional[int], rest: str,
+                       waiting: Optional[AwaitInput] = None) -> None:
         parts = rest.split(":")
         op = parts[0]
         name = parts[1] if len(parts) > 1 else ""
@@ -1427,21 +1430,23 @@ class AdminBot:
             except (IndexError, ValueError):
                 return default
 
-        option = parts[2] if len(parts) > 2 else ""
-        if name == "terminal" and op in ("o", "q", "x"):
-            if option not in xlx_lists.TERMINAL_OPTIONS:
-                self.show_terminal(chat_id, message_id)
-            elif op == "o":
-                self.ask_option_value(user, chat_id, message_id, option)
-            elif op == "q":
-                self.preview_list_change(
-                    user, chat_id, message_id, name, "set",
-                    parts[3] if len(parts) > 3 else "", option=option)
-            else:
-                self.preview_list_change(user, chat_id, message_id, name,
-                                         "unset", option=option)
+        arg = parts[2] if len(parts) > 2 else ""
+        if name == "terminal" and op == "p" and \
+                arg in ("setup", "address", "modules"):
+            self.terminal_ask(user, chat_id, message_id, arg,
+                              "modules" if arg == "modules" else "address")
             return
-        if name == "terminal" and op in ("v", "a", "s", "e", "r"):
+        if name == "terminal" and op == "q":
+            if waiting and waiting.option:
+                self.terminal_value(user, chat_id, message_id, waiting, arg)
+            else:
+                self.show_terminal(chat_id, message_id)
+            return
+        if name == "terminal" and op == "x":
+            self.preview_list_change(user, chat_id, message_id, name,
+                                     "unpair")
+            return
+        if name == "terminal":
             self.show_terminal(chat_id, message_id)
             return
         if op == "v":
@@ -1520,7 +1525,7 @@ class AdminBot:
 
     def show_terminal(self, chat_id: int,
                       message_id: Optional[int]) -> None:
-        """xlxd.terminal: two fixed options, edited by value only."""
+        """xlxd.terminal: address + modules, always as a pair."""
         name = "terminal"
         ldef = xlx_lists.LISTS[name]
         lf, err = self.load_list(name)
@@ -1531,31 +1536,38 @@ class AdminBot:
             self.show(chat_id, message_id, "\n".join(lines + [esc(err)]),
                       self.back_row("m:lists"))
             return
-        editable = self.list_editable(name)
-        rows = []
-        for option, (title, desc, default) in \
+        values = {o: lf.option_value(o) for o in xlx_lists.TERMINAL_OPTIONS}
+        for option, (title, _desc, default) in \
                 xlx_lists.TERMINAL_OPTIONS.items():
-            value = lf.option_value(option)
-            if value is None:
-                lines.append("<b>{}</b>: <i>{}</i>".format(
-                    title, esc(default)))
+            if values[option] is None:
+                lines.append("<b>{}</b>: <i>not set (xlxd default: {})</i>"
+                             .format(title, esc(default)))
             else:
                 lines.append("<b>{}</b>: <code>{}</code>".format(
-                    title, esc(value)))
+                    title, esc(values[option])))
             if len(lf.option_lines(option)) > 1:
                 lines.append("    \u26A0\ufe0f {} lines, xlxd uses the last; "
                              "saving keeps one".format(
                                  len(lf.option_lines(option))))
-            if editable:
-                row = [("{} {}".format(EDIT, title),
-                        "l:o:{}:{}".format(name, option))]
-                if value is not None:
-                    row.append(("\u2796 Remove {}".format(option),
-                                "l:x:{}:{}".format(name, option)))
-                rows.append(row)
+        both = all(v is not None for v in values.values())
+        none = all(v is None for v in values.values())
+        if not both and not none:
+            lines.append("\n\u26A0\ufe0f Only one option is set: address and "
+                         "modules go together. Set both or remove it.")
         lines.append("\nApplies within {} s, no restart.".format(
             ldef.reload))
-        if editable:
+        rows = []
+        if self.list_editable(name):
+            if both:
+                rows.append([("{} Address".format(EDIT),
+                              "l:p:terminal:address"),
+                             ("{} Modules".format(EDIT),
+                              "l:p:terminal:modules")])
+            else:
+                rows.append([("\u2795 Set address and modules",
+                              "l:p:terminal:setup")])
+            if not none:
+                rows.append([("\u2796 Remove both", "l:x:terminal")])
             rows.append([("\u21A9\ufe0f Undo last change", "l:u:" + name)])
         else:
             lines.append("{} Read-only from Telegram, see xlx_admin_keys on "
@@ -1563,34 +1575,98 @@ class AdminBot:
         rows += self.back_row("m:lists", refresh="l:v:{}:0".format(name))
         self.show(chat_id, message_id, "\n".join(lines), rows)
 
-    def ask_option_value(self, user: dict, chat_id: int,
-                         message_id: Optional[int], option: str) -> None:
+    def reflector_ip(self) -> Optional[str]:
+        """LISTEN_IP of xlxd.ini when it is a real address (not 0.0.0.0)."""
+        ini, _err = self.load_ini()
+        if ini is None:
+            return None
+        ip = ini.value(xlx_ini.KEY_BY_ID["REFLECTOR.LISTEN_IP"])
+        return ip if ip and ip != "0.0.0.0" else None
+
+    def terminal_ask(self, user: dict, chat_id: int,
+                     message_id: Optional[int], mode: str, step: str,
+                     pair_address: str = "") -> None:
+        """Asks one terminal value. mode setup = address then modules;
+        mode address / modules = change one value, keep the other."""
         name = "terminal"
         if not self.list_editable(name):
             self.show_terminal(chat_id, message_id)
             return
-        title, desc, default = xlx_lists.TERMINAL_OPTIONS[option]
         lf, err = self.load_list(name)
-        current = lf.option_value(option) if lf else None
+        if err:
+            self.show_terminal(chat_id, message_id)
+            return
+        title, desc, default = xlx_lists.TERMINAL_OPTIONS[step]
+        current = lf.option_value(step)
         self.awaiting[user["id"]] = AwaitInput(
             chat_id, message_id, time.monotonic() + self.cfg.input_timeout,
-            list_name=name, option=option)
-        lines = [self.header(self.list_crumbs(name, title)),
-                 "Now: {}".format("<code>{}</code>".format(esc(current))
-                                  if current else "<i>{}</i>".format(
-                                      esc(default))),
-                 "{} Send only the new value as a message: {}.".format(
-                     EDIT, esc(desc)),
-                 "The line is written as <code>{} &lt;value&gt;</code>."
-                 .format(option),
-                 "Waiting {:.0f} s. /cancel to stop.".format(
-                     self.cfg.input_timeout)]
+            list_name=name, option=step, mode=mode,
+            pair_address=pair_address)
+        leaf = "Set address and modules" if mode == "setup" else title
+        lines = [self.header(self.list_crumbs(name, leaf))]
+        if mode == "setup":
+            lines.append("<b>Step {} of 2: {}</b>".format(
+                1 if step == "address" else 2, title.lower()))
+            if pair_address:
+                lines.append("Address: <code>{}</code>".format(
+                    esc(pair_address)))
+        lines.append("Now: {}".format(
+            "<code>{}</code>".format(esc(current)) if current
+            else "<i>not set</i>"))
+        lines.append("{} Send only the value: {}. The line is written as "
+                     "<code>{} &lt;value&gt;</code>.".format(
+                         EDIT, esc(desc), step))
+        lines.append("Waiting {:.0f} s. /cancel to stop.".format(
+            self.cfg.input_timeout))
         rows = []
-        if option == "modules":
-            rows.append([("* (all modules)",
-                          "l:q:{}:modules:*".format(name))])
+        if step == "address":
+            ip = self.reflector_ip()
+            if ip and ip != current:
+                rows.append([("Reflector IP {}".format(ip),
+                              "l:q:terminal:" + ip)])
+        else:
+            if current != "*":
+                rows.append([("* (all modules)", "l:q:terminal:*")])
+        if mode == "setup" and current and \
+                not (step == "modules" and current == "*"):
+            rows.append([("Keep {}".format(current),
+                          "l:q:terminal:" + current)])
         rows.append([("Cancel", "l:v:{}:0".format(name))])
         self.show(chat_id, message_id, "\n".join(lines), rows)
+
+    def terminal_value(self, user: dict, chat_id: int,
+                       message_id: Optional[int], w: AwaitInput,
+                       value: str) -> None:
+        """One terminal value received (typed or from a button)."""
+        name = "terminal"
+        value = value.strip()
+        try:
+            norm = xlx_lists.normalize(name, "{} {}".format(w.option, value))
+        except xlx_lists.ListError as exc:
+            self.show(chat_id, message_id, "{}\n\u274C {}".format(
+                self.header(self.list_crumbs(name)), esc(exc)),
+                [[("{} Type again".format(EDIT),
+                   "l:p:terminal:" + w.mode)]] +
+                self.back_row("l:v:terminal:0"))
+            return
+        value = norm.split(" ", 1)[1]
+        lf, err = self.load_list(name)
+        if err:
+            self.show_terminal(chat_id, message_id)
+            return
+        if w.mode == "setup" and w.option == "address":
+            self.terminal_ask(user, chat_id, message_id, "setup", "modules",
+                              pair_address=value)
+            return
+        if w.mode == "setup":
+            address, modules = w.pair_address, value
+        elif w.option == "address":
+            address, modules = value, lf.option_value("modules") or "*"
+        else:
+            address, modules = lf.option_value("address") or "", value
+        self.preview_list_change(user, chat_id, message_id, name, "pair",
+                                 "{} {}".format(address, modules),
+                                 option=w.mode)
 
     def pick_entry(self, chat_id: int, message_id: Optional[int], name: str,
                    mode: str, page: int = 0) -> None:
@@ -1657,9 +1733,10 @@ class AdminBot:
         ldef = xlx_lists.LISTS[name]
         back = "l:v:{}:0".format(name)
         verb = {"add": "Add", "edit": "Edit", "remove": "Remove",
-                "set": "Set", "unset": "Remove"}[op]
-        crumbs = self.list_crumbs(name, "{} {}".format(verb, option)
-                                  if option else verb)
+                "pair": "Set", "unpair": "Remove"}[op]
+        # option = terminal flow (setup, address, modules), for Type again
+        crumbs = self.list_crumbs(name, "{} address and modules".format(verb)
+                                  if op in ("pair", "unpair") else verb)
         if not self.list_editable(name):
             self.show(chat_id, message_id, "{}\n{} The {} is read-only from "
                       "Telegram.".format(self.header(crumbs), LOCK,
@@ -1675,12 +1752,12 @@ class AdminBot:
             expected = lf.entries[index].text
         try:
             _text, removed, added = xlx_lists.plan(lf, op, value, index,
-                                                   expected, option)
+                                                   expected)
         except xlx_lists.ListError as exc:
             rows = []
-            if option:
+            if op == "pair":
                 rows.append([("{} Type again".format(EDIT),
-                              "l:o:{}:{}".format(name, option))])
+                              "l:p:terminal:{}".format(option or "setup"))])
             elif op in ("add", "edit"):
                 rows.append([("{} Type again".format(EDIT),
                               "l:{}:{}{}".format(
@@ -1690,10 +1767,11 @@ class AdminBot:
                 self.header(crumbs), esc(exc)), rows + self.back_row(back))
             return
         diff = ["- " + r for r in removed] + ["+ " + a for a in added]
-        if option:
-            question = "{} the {} option?".format(verb, option) \
-                if op == "unset" else "Set {} to {}?".format(
-                    option, added[0].split(" ", 1)[1])
+        if op == "pair":
+            question = "Set address {} and modules {}?".format(
+                *value.split()[:2])
+        elif op == "unpair":
+            question = "Remove both terminal options?"
         else:
             question = "{} {} the {}?".format(
                 verb, "entry {} of".format(index + 1) if op != "add"
@@ -1703,13 +1781,14 @@ class AdminBot:
                  "<pre>{}</pre>".format(esc("\n".join(diff)))]
         for w in xlx_lists.warnings(name, lf, removed, added):
             lines.append("\u2757 " + esc(w))
-        if op == "unset":
-            lines.append("Without the line xlxd uses: {}.".format(
-                esc(xlx_lists.TERMINAL_OPTIONS[option][2])))
+        if op == "unpair":
+            lines.append("Without them xlxd uses: address = {}, modules = {}."
+                         .format(*[esc(d) for _t, _d, d in
+                                   xlx_lists.TERMINAL_OPTIONS.values()]))
         lines.append("xlxd re-reads the {} within {} s, no restart. A "
                      "backup is made first. This button expires in {:.0f} s."
-                     .format("file" if option else "list", ldef.reload,
-                             self.cfg.confirm_timeout))
+                     .format("file" if op in ("pair", "unpair") else "list",
+                             ldef.reload, self.cfg.confirm_timeout))
         nonce = secrets.token_hex(8)
         mid = self.show(chat_id, message_id, "\n".join(lines),
                         [[("\u2705 Confirm", "y:" + nonce),
@@ -1722,13 +1801,8 @@ class AdminBot:
                     name, op, "; ".join(diff))}
         if op in ("add", "edit"):
             data["value"] = added[0]
-        if option:
-            data["option"] = option
-            if op == "set":
-                data["value"] = added[0].split(" ", 1)[1]
-            if op == "unset":
-                data["summary"] += " (default: {})".format(
-                    xlx_lists.TERMINAL_OPTIONS[option][2])
+        if op == "pair":
+            data["value"] = value
         if op in ("edit", "remove"):
             data["index"] = index
             data["expected"] = expected

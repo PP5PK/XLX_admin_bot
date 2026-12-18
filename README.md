@@ -112,20 +112,26 @@ and **Undo last change**:
 | | `NXnnnnn host:port M`, `P25nnnnn host:port M` | `NX10200 nxdn.example.com:41400 B` |
 | | `REFnnn` / `XRFnnn` / `DCSnnn host[:port] LR` (local + remote module) | `REF001 ref001.example.com EA` |
 
-**Terminal** is not a list but two fixed options, each on its own line. The screen shows
-**Address** and **Modules** with the value in use (or xlxd's default when the line is
-missing), and per option **✏️ Edit** and **➖ Remove**, plus **Undo last change**. Only the
-value is asked; the bot writes the option name:
+**Terminal** is not a list but two options that always go together, each on its own
+line: the file holds both or neither.
 
 ```
-address 94.141.97.97      ← Address: an IPv4 address (default: none, the address
-                            the request was sent to)
-modules *                 ← Modules: letters such as BCD, or * for all (default *,
-                            also a button)
+address 94.141.97.97      ← IPv4 address, usually the reflector's own IP
+modules *                 ← module letters such as BCD, or * for all
 ```
 
-A new option goes right after its commented example (`#address 193.1.2.3`), and a
-duplicate line is dropped when the option is saved (xlxd uses the last one).
+- With no options, **➕ Set address and modules** asks the address (step 1) and the
+  modules (step 2), then writes both lines in one change. Only the values are asked; the
+  bot writes `address` and `modules`.
+- The address step offers a **Reflector IP** button with `LISTEN_IP` from `xlxd.ini`
+  (when it is not `0.0.0.0`); the modules step offers **\* (all modules)**.
+- With both set, **✏️ Address** and **✏️ Modules** change one value and keep the other;
+  **➖ Remove both** removes the two lines (xlxd then answers with the address the request
+  was sent to, on all modules).
+- A file with only one of the two is flagged; **Set address and modules** completes it
+  (with a **Keep** button for the value already there) or **Remove both** clears it.
+- The pair goes right after the commented examples (`#address 193.1.2.3`,
+  `#modules BCD`); duplicate lines are dropped when the pair is saved.
 
 Callsigns have 7 characters at most, with `*` only at the end (xlxd compares 7 characters
 and turns the 8th into a module). Every list can be made read-only with `xlx_admin_keys`.
@@ -193,7 +199,7 @@ binary built with a changed `main.h` uses its own.
   `systemctl restart xlxd.service`. The command is fixed in the unit and the content of
   the file is never read, so the bot cannot ask root for anything else.
 - **xlxd.ini and lists without root**: the bot only asks for an operation (`set`,
-  `default`, `undo`, `list_add`, `list_edit`, `list_remove`, `list_set`, `list_unset`,
+  `default`, `undo`, `list_add`, `list_edit`, `list_remove`, `list_pair`, `list_unpair`,
   `list_undo`) in
   `/run/xlx_admin_bot/apply.request`. The root unit `xlx_admin_apply.path`
   starts `xlx_admin_apply.service`, which runs `xlx_admin_apply.py`. The helper takes no
@@ -344,7 +350,7 @@ systemctl restart xlx_admin_bot
 If a unit file changed in the update, copy it again and run `systemctl daemon-reload`
 before the restart. New settings are documented in `xlx_admin_bot.env.example`.
 
-**From 0.5.0 to 0.5.1 (terminal by value)**: `git pull` and restart the bot.
+**From 0.5.0 or 0.5.1 to 0.5.2 (terminal options as a pair)**: `git pull` and restart the bot.
 
 **From 0.4 to 0.5 (lists)**: `git pull` and restart the bot; no new unit or command. The
 lists are editable by default, also with a policy file saved by 0.4; lock them with

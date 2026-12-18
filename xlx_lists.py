@@ -84,10 +84,12 @@ ORDER = ["whitelist", "blacklist", "interlink", "terminal"]
 
 # xlxd.terminal is not a list of entries but two options, each on its own
 # line, "address <IPv4>" and "modules <letters or *>" (cg3protocol.cpp).
-# Without the line xlxd uses the default below.
+# They are written and removed as a pair: the file holds both or neither.
+# Without them xlxd uses the defaults below.
 TERMINAL_OPTIONS = {
-    "address": ("Address", "IP the terminal route responder answers with",
-                "not set: the address the request was sent to"),
+    "address": ("Address", "IP the terminal route responder answers with, "
+                "usually the reflector's own IP",
+                "the address the request was sent to"),
     "modules": ("Modules", "module letters, e.g. BCD, or * for all",
                 "* (all modules)"),
 }
@@ -321,43 +323,44 @@ class ListFile:
         tokens = TOKEN_SPLIT.split(lines[-1].text)
         return tokens[1] if len(tokens) > 1 else None
 
-    def with_option(self, option: str, value: str) -> Tuple[str, str]:
-        """Sets an option: replaces its line (and drops duplicates), or adds
-        it after its commented example, or at the end (address first)."""
-        line = normalize(self.name, "{} {}".format(option, value))
-        if self.option_value(option) == line.split(" ", 1)[1] and \
-                len(self.option_lines(option)) == 1:
-            raise ListError("{} is already {}".format(option,
-                                                      line.split(" ", 1)[1]))
+    def with_pair(self, address: str,
+                  modules: str) -> Tuple[str, List[str]]:
+        """Writes 'address X' and 'modules Y' on consecutive lines, where
+        the old option lines were, else after the commented examples, else
+        at the end. Other option lines (duplicates) are dropped."""
+        new = [normalize(self.name, "address " + address),
+               normalize(self.name, "modules " + modules)]
+        olds = [e for e in self.entries
+                if TOKEN_SPLIT.split(e.text)[0].lower() in TERMINAL_OPTIONS]
+        if [e.text for e in olds] == new:
+            raise ListError("the terminal options are already {} / {}"
+                            .format(*[n.split(" ", 1)[1] for n in new]))
         lines = list(self.lines)
-        current = self.option_lines(option)
-        if current:
-            lines[current[0].line] = line
-            for e in sorted(current[1:], key=lambda e: -e.line):
-                del lines[e.line]
-            return self._render(lines), line
-        # the commented example ("#address 193.1.2.3"), not the help text
-        examples = [i for i, raw in enumerate(lines)
-                    if re.match(r"^\s*#{}\s+\S+\s*$".format(option), raw)]
-        example = examples[-1] if examples else None
-        if example is not None:
-            lines.insert(example + 1, line)
-            return self._render(lines), line
-        while lines and lines[-1].strip() == "":
-            lines.pop()
-        other = self.option_lines("address")
-        if option == "address" and self.option_lines("modules"):
-            lines.insert(self.option_lines("modules")[0].line, line)
-        elif option == "modules" and other:
-            lines.insert(other[-1].line + 1, line)
+        if olds:
+            at = olds[0].line
         else:
-            lines.append(line)
-        return self._render(lines + [""]), line
-
-    def without_option(self, option: str) -> str:
-        lines = list(self.lines)
-        for e in sorted(self.option_lines(option), key=lambda e: -e.line):
+            # after the commented examples ("#address 193.1.2.3")
+            examples = [i for i, raw in enumerate(lines)
+                        if re.match(r"^\s*#(address|modules)\s+\S+\s*$",
+                                    raw)]
+            if examples:
+                at = examples[-1] + 1
+            else:
+                while lines and lines[-1].strip() == "":
+                    lines.pop()
+                at = len(lines)
+        for e in sorted(olds, key=lambda e: -e.line):
             del lines[e.line]
+            if e.line < at:
+                at -= 1
+        lines[at:at] = new
+        return self._render(lines), new
+
+    def without_pair(self) -> str:
+        lines = list(self.lines)
+        for e in sorted(self.entries, key=lambda e: -e.line):
+            if TOKEN_SPLIT.split(e.text)[0].lower() in TERMINAL_OPTIONS:
+                del lines[e.line]
         return self._render(lines)
 
     def with_removed(self, index: int,
@@ -372,18 +375,25 @@ def plan(lf: ListFile, op: str, value: str = "", index: int = -1,
          expected: Optional[str] = None,
          option: str = "") -> Tuple[str, List[str], List[str]]:
     """(new text, removed entries, added entries). Raises ListError.
-    Terminal: op "set" / "unset" with option address|modules (value = the
-    value only, the option name is added here)."""
-    if op in ("set", "unset"):
-        if lf.name != "terminal" or option not in TERMINAL_OPTIONS:
-            raise ListError("unknown option")
-        old = lf.option_lines(option)
-        if op == "set":
-            text, line = lf.with_option(option, value)
-            return text, [e.text for e in old], [line]
+    Terminal: op "pair" with value "<address> <modules>" (values only, the
+    option names are added here) or "unpair"; both options always together.
+    """
+    if op in ("pair", "unpair"):
+        if lf.name != "terminal":
+            raise ListError("unknown operation")
+        old = [e.text for e in lf.entries
+               if TOKEN_SPLIT.split(e.text)[0].lower() in TERMINAL_OPTIONS]
+        if op == "pair":
+            parts = value.split()
+            if len(parts) != 2:
+                raise ListError("both values are needed: address and "
+                                "modules")
+            text, lines = lf.with_pair(parts[0], parts[1])
+            return text, [o for o in old if o not in lines], \
+                [n for n in lines if n not in old]
         if not old:
-            raise ListError("{} is not set".format(option))
-        return lf.without_option(option), [e.text for e in old], []
+            raise ListError("the terminal options are not set")
+        return lf.without_pair(), old, []
     if lf.name == "terminal":
         raise ListError("the terminal options are set one by one")
     if op == "add":

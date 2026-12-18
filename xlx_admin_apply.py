@@ -17,8 +17,8 @@ Operations
   undo     restore the newest backup made by this helper
   list_add / list_edit / list_remove / list_undo
            the same for one entry of a list file (fixed paths in /xlxd)
-  list_set / list_unset
-           one option of xlxd.terminal (address, modules)
+  list_pair / list_unpair
+           the address + modules options of xlxd.terminal, always together
 
 Every write:
   * is refused if xlxd.ini changed since the bot read it (sha256 "base")
@@ -309,7 +309,7 @@ def apply_list(req: dict, lists_dir: str, backup_folder: str,
         raise ApplyError("{} is not valid UTF-8; edit it by hand".format(
             ldef.filename))
     restored = None
-    if op in ("add", "edit", "remove", "set", "unset"):
+    if op in ("add", "edit", "remove", "pair", "unpair"):
         try:
             index = int(req.get("index", -1))
         except (TypeError, ValueError):
