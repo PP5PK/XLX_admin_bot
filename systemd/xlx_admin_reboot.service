@@ -1,0 +1,10 @@
+# Runs as root. The condition deletes the request and checks that
+# SYSTEM.REBOOT is allowed in /etc/xlx_admin_bot.keys; the only command is a
+# reboot. The content of the request file is never read.
+[Unit]
+Description=Reboot the server on request of xlx_admin_bot
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/python3 -I /opt/xlx_admin_bot/xlx_admin_apply.py --reboot-check
+ExecStart=/usr/bin/systemctl reboot

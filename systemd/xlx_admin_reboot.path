@@ -1,0 +1,12 @@
+# Root-side half of the reboot: the admin bot (unprivileged) creates the
+# request file after two confirmations, this unit sees it and starts
+# xlx_admin_reboot.service. /run is emptied by the reboot, so it cannot loop.
+[Unit]
+Description=Watch for xlx_admin_bot reboot requests
+
+[Path]
+PathExists=/run/xlx_admin_bot/reboot.request
+Unit=xlx_admin_reboot.service
+
+[Install]
+WantedBy=multi-user.target

@@ -10,6 +10,8 @@ Commands (private chat only, authorised Telegram ids only):
   /config        xlxd.ini by section; editable keys can be changed
   /lists         whitelist, blacklist, interlink, terminal: add, edit,
                  remove, undo
+  /server        server status and reboot (two confirmations)
+  /activity      last changes made with the bot (audit log)
   /cancel        stop typing a value
 
 The menu is one message that is edited in place as the admin moves through
@@ -44,7 +46,9 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -58,7 +62,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import xlx_ini  # noqa: E402
 import xlx_lists  # noqa: E402
 
-VERSION = "0.5.3"
+VERSION = "0.6.0"
 
 log = logging.getLogger("xlx_admin_bot")
 
@@ -133,6 +137,8 @@ class Config:
     ini_path: str
     policy_path: str
     lists_dir: str
+    reboot_request: str
+    reboot_state: str
     apply_request: str
     apply_result: str
     backup_dir: str
@@ -184,6 +190,11 @@ class Config:
             # Read-only here too; the helper always reads the default path
             policy_path=get("XLX_POLICY_PATH", xlx_ini.POLICY_PATH),
             lists_dir=get("XLX_LISTS_DIR", xlx_lists.LISTS_DIR),
+            # Must match systemd/xlx_admin_reboot.path
+            reboot_request=get("ADMIN_REBOOT_REQUEST",
+                               "/run/xlx_admin_bot/reboot.request"),
+            reboot_state=get("ADMIN_REBOOT_STATE",
+                             "/var/lib/xlx_admin_bot/reboot.json"),
             apply_request=get("ADMIN_APPLY_REQUEST",
                               "/run/xlx_admin_bot/apply.request"),
             apply_result=get("ADMIN_APPLY_RESULT",
@@ -462,7 +473,8 @@ MENUS: Dict[str, dict] = {
         "title": "Main menu",
         "parent": None,
         "rows": [
-            [("\U0001F4CA Status", "a:status:-:main")],
+            [("\U0001F4CA Status", "a:status:-:main"),
+             ("\U0001F5A5 Server", "m:server")],
             [("\u2699\ufe0f Service", "m:service"),
              ("\U0001F4DC Logs", "m:logs")],
             [("\U0001F6E0 Configuration", "m:config"),
@@ -483,6 +495,15 @@ MENUS: Dict[str, dict] = {
         "rows": [
             [("10 lines", "a:logs:10:logs"), ("20 lines", "a:logs:20:logs"),
              ("50 lines", "a:logs:50:logs")],
+            [("\U0001F9FE Bot activity", "a:activity:-:logs")],
+        ],
+    },
+    "server": {
+        "title": "Server",
+        "parent": "main",
+        "rows": [
+            [("\U0001F4CA Server status", "a:server:-:server")],
+            [("\U0001F501 Reboot server", "a:reboot:-:server")],
         ],
     },
     "lists": {
@@ -556,6 +577,8 @@ class AwaitInput:
 
     @property
     def back(self) -> str:
+        if self.mode == "reboot":
+            return "m:server"
         if self.list_name:
             return "l:v:{}:0".format(self.list_name)
         return "c:k:{}:{}".format(self.section, self.key)
@@ -582,6 +605,8 @@ class AdminBot:
         "/restart - restart the reflector (asks for confirmation)\n"
         "/config - xlxd.ini settings\n"
         "/lists - whitelist, blacklist, interlink, terminal\n"
+        "/server - server status and reboot\n"
+        "/activity - last changes made with the bot\n"
         "/cancel - stop typing a value\n"
         "/help - this message")
 
@@ -593,6 +618,7 @@ class AdminBot:
         self.pending: Dict[str, Pending] = {}
         self.awaiting: Dict[int, AwaitInput] = {}
         self.watches: List[ReloadWatch] = []
+        self.reboot_wait: Optional[dict] = None   # reboot asked, not seen yet
         self.stop = False
         self.started_wall = time.time()
         self.offset = self._load_offset()
@@ -632,9 +658,11 @@ class AdminBot:
 
     def run_telegram(self) -> None:
         self._set_commands()
+        self.check_reboot_state()
         while not self.stop:
             # Poll in short steps while something has to be checked
-            busy = self.watches or self.pending or self.awaiting
+            busy = (self.watches or self.pending or self.awaiting or
+                    self.reboot_wait)
             payload = {"timeout": 10 if busy else 50,
                        "allowed_updates": ["message", "callback_query"]}
             if self.offset is not None:
@@ -660,6 +688,7 @@ class AdminBot:
             self.expire_pending()
             self.expire_input()
             self.check_watches()
+            self.check_reboot_wait()
         except Exception:  # noqa: BLE001
             log.exception("Error in housekeeping")
 
@@ -672,6 +701,9 @@ class AdminBot:
             {"command": "config", "description": "xlxd.ini settings"},
             {"command": "lists", "description": "Whitelist, blacklist, "
                                                 "interlink, terminal"},
+            {"command": "server", "description": "Server status and reboot"},
+            {"command": "activity", "description": "Last changes made with "
+                                                   "the bot"},
             {"command": "cancel", "description": "Stop typing a value"},
             {"command": "help", "description": "Help"},
         ]
@@ -791,6 +823,10 @@ class AdminBot:
     def on_text(self, user: dict, chat_id: int, text: str) -> None:
         text = (text or "").strip()
         waiting = self.awaiting.pop(user.get("id"), None)
+        if waiting and waiting.mode == "reboot":
+            # second factor of the reboot: anything but the exact name stops
+            self.reboot_second_factor(user, chat_id, waiting, text)
+            return
         if not text.startswith("/"):
             if waiting and time.monotonic() < waiting.expires:
                 self.on_typed_value(user, chat_id, waiting, text)
@@ -808,6 +844,10 @@ class AdminBot:
             self.show_menu(chat_id, None, "config")
         elif cmd == "/lists":
             self.show_menu(chat_id, None, "lists")
+        elif cmd == "/server":
+            self.show_menu(chat_id, None, "server")
+        elif cmd == "/activity":
+            self.run_action(user, chat_id, None, "activity", "-", None)
         elif cmd == "/help":
             self.show(chat_id, None, self.HELP.format(
                 VERSION, self.cfg.logs_default, self.cfg.logs_max),
@@ -880,6 +920,18 @@ class AdminBot:
         elif action == "restart":
             self.start_restart(user, chat_id, message_id,
                                "m:" + (back or "main"))
+        elif action == "server":
+            self.audit.write(user, "server_status", change=False)
+            self.show(chat_id, message_id, self.render_server(back),
+                      self.back_row(back or "main",
+                                    "a:server:-:{}".format(back or "-")))
+        elif action == "reboot":
+            self.start_reboot(user, chat_id, message_id,
+                              "m:" + (back or "main"))
+        elif action == "activity":
+            self.show(chat_id, message_id, self.render_activity(back),
+                      self.back_row(back or "main",
+                                    "a:activity:-:{}".format(back or "-")))
 
     def render_status(self, back: Optional[str] = None) -> str:
         st = self.xlx.unit_state()
@@ -1929,6 +1981,292 @@ class AdminBot:
         self.audit.write(p.user, "list_result", "ok", "{} backup={}".format(
             p.data["summary"], result.get("backup", "")))
 
+    # ---- server ---------------------------------------------------------
+
+    @staticmethod
+    def boot_id() -> str:
+        try:
+            with open("/proc/sys/kernel/random/boot_id") as fh:
+                return fh.read().strip()
+        except OSError:
+            return ""
+
+    @staticmethod
+    def system_uptime() -> Optional[float]:
+        try:
+            with open("/proc/uptime") as fh:
+                return float(fh.read().split()[0])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def render_server(self, back: Optional[str] = None) -> str:
+        host = socket.gethostname()
+        lines = [self.header(self.crumbs(back, "Server status"),
+                             time.strftime("%H:%M:%S")),
+                 "\U0001F5A5 <b>{}</b>".format(esc(host))]
+        up = self.system_uptime()
+        if up is not None:
+            booted = time.strftime("%Y-%m-%d %H:%M",
+                                   time.localtime(time.time() - up))
+            lines.append("Up {} \u00b7 booted {}".format(
+                human_duration(up), booted))
+        try:
+            load = os.getloadavg()
+            lines.append("Load {:.2f} {:.2f} {:.2f} \u00b7 {} CPU".format(
+                load[0], load[1], load[2], os.cpu_count() or "?"))
+        except OSError:
+            pass
+        try:
+            info = {}
+            with open("/proc/meminfo") as fh:
+                for line in fh:
+                    name, _, rest = line.partition(":")
+                    info[name] = int(rest.split()[0]) * 1024
+            total, avail = info["MemTotal"], info["MemAvailable"]
+            lines.append("Memory {:.0f} of {:.0f} MiB used ({:.0f}%)".format(
+                (total - avail) / 2**20, total / 2**20,
+                100.0 * (total - avail) / total))
+        except (OSError, KeyError, ValueError, ZeroDivisionError):
+            pass
+        try:
+            du = shutil.disk_usage("/")
+            lines.append("Disk / {:.1f} of {:.1f} GiB used ({:.0f}%)".format(
+                du.used / 2**30, du.total / 2**30, 100.0 * du.used / du.total))
+        except (OSError, ZeroDivisionError):
+            pass
+        st = self.xlx.unit_state()
+        xml = self.xlx.xml_summary()
+        lines.append("{} {} {}{}".format(
+            "\U0001F7E2" if st.get("ActiveState") == "active"
+            else "\U0001F534", esc(self.cfg.service),
+            esc(st.get("ActiveState", "?")),
+            " \u00b7 {} \u00b7 {}".format(
+                plural(xml["nodes"], "node", "nodes"),
+                plural(xml["peers"], "link", "links")) if xml else ""))
+        return "\n".join(lines)
+
+    def reboot_allowed(self) -> bool:
+        return "SYSTEM.REBOOT" in self.editable()
+
+    def start_reboot(self, user: dict, chat_id: int,
+                     message_id: Optional[int], back: str) -> None:
+        host = socket.gethostname()
+        crumbs = menu_path("server") + ["Reboot"]
+        if not self.reboot_allowed():
+            self.show(chat_id, message_id, "{}\n{} Reboot is locked, see "
+                      "xlx_admin_keys on the server.".format(
+                          self.header(crumbs), LOCK), self.back_row(back))
+            return
+        if self.reboot_wait:
+            self.show(chat_id, message_id, "{}\nA reboot was already asked "
+                      "and is in progress.".format(self.header(crumbs)),
+                      self.back_row(back))
+            return
+        xml = self.xlx.xml_summary()
+        up = self.system_uptime()
+        lines = [self.header(crumbs),
+                 "\u26A0\ufe0f <b>Reboot the server {}?</b>".format(esc(host)),
+                 "Up {}.".format(human_duration(up)) if up is not None
+                 else "",
+                 "Everything stops: the reflector ({}), the monitor bot and "
+                 "this bot, until the server is back.".format(
+                     "{} and {} will be disconnected".format(
+                         plural(xml["nodes"], "node", "nodes"),
+                         plural(xml["peers"], "link", "links"))
+                     if xml else "connected stations will be disconnected"),
+                 "If the server does not come back, Telegram and SSH are "
+                 "lost until it is fixed at the provider.",
+                 "Step 1 of 2. This button expires in {:.0f} s.".format(
+                     self.cfg.confirm_timeout)]
+        nonce = secrets.token_hex(8)
+        mid = self.show(chat_id, message_id,
+                        "\n".join(line for line in lines if line),
+                        [[("\u2705 Confirm reboot", "y:" + nonce),
+                          ("Cancel", "n:" + nonce)]])
+        if mid is None:
+            return
+        self.drop_pending_of(user)
+        self.pending[nonce] = Pending(nonce, "reboot", user, chat_id, mid,
+                                      back, {"summary": "reboot " + host})
+        self.audit.write(user, "reboot_requested", detail=host)
+
+    def ask_reboot_name(self, user: dict, p: Pending) -> None:
+        host = socket.gethostname()
+        self.awaiting[user["id"]] = AwaitInput(
+            p.chat_id, p.message_id,
+            time.monotonic() + self.cfg.confirm_timeout, mode="reboot")
+        self.tg.edit(p.chat_id, p.message_id,
+                     "{}\n\U0001F510 <b>Step 2 of 2</b>: send the server "
+                     "name <code>{}</code> as a message to reboot.\nAnything "
+                     "else, /cancel or {:.0f} s without an answer stops."
+                     .format(self.header(menu_path("server") + ["Reboot"]),
+                             esc(host), self.cfg.confirm_timeout),
+                     self.back_row(p.back))
+
+    def reboot_second_factor(self, user: dict, chat_id: int,
+                             w: AwaitInput, text: str) -> None:
+        host = socket.gethostname()
+        back = self.back_row("m:server")
+        if time.monotonic() >= w.expires or text.strip() != host:
+            why = ("too late" if time.monotonic() >= w.expires
+                   else "the name does not match")
+            self.tg.edit(w.chat_id, w.message_id,
+                         "Reboot not done: {}.".format(why), back)
+            self.audit.write(user, "reboot_cancelled", detail=why)
+            return
+        self.tg.edit(w.chat_id, w.message_id,
+                     "\U0001F501 Rebooting <b>{}</b>\u2026 I will tell you "
+                     "when it is back.".format(esc(host)))
+        self.audit.write(user, "reboot_confirmed", detail=host)
+        self.do_reboot(user, chat_id, w.message_id)
+
+    def do_reboot(self, user: dict, chat_id: int, message_id: int) -> None:
+        state = {"user": user.get("id"), "username": user.get("username"),
+                 "chat": chat_id, "asked": time.time(),
+                 "boot_id": self.boot_id()}
+        if self.cfg.dry_run:
+            self.tg.edit(chat_id, message_id, "[dry-run] Would write {} and "
+                         "{}; the root unit would reboot the server.".format(
+                             esc(self.cfg.reboot_state),
+                             esc(self.cfg.reboot_request)),
+                         self.back_row("m:server"))
+            self.audit.write(user, "reboot_result", "dry-run")
+            return
+        try:
+            for path, payload in ((self.cfg.reboot_state, state),
+                                  (self.cfg.reboot_request,
+                                   {"user": user.get("id"),
+                                    "time": int(time.time())})):
+                tmp = "{}.{}.tmp".format(path, os.getpid())
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, path)
+        except OSError as exc:
+            self.tg.edit(chat_id, message_id, "\u274C Cannot write the reboot "
+                         "request: {}".format(esc(exc)),
+                         self.back_row("m:server"))
+            self.audit.write(user, "reboot_result", "failed", str(exc))
+            return
+        self.reboot_wait = {"chat": chat_id, "user": user,
+                            "deadline": time.monotonic() + 180}
+
+    def check_reboot_wait(self) -> None:
+        """Still running 3 min after a reboot request: it did not happen."""
+        w = self.reboot_wait
+        if not w or time.monotonic() < w["deadline"]:
+            return
+        self.reboot_wait = None
+        self._drop_reboot_state()
+        refused = os.path.exists(self.cfg.reboot_request)
+        self.tg.send(w["chat"], "\u274C The server did not reboot within 3 "
+                     "min. {}".format(
+                         "Is xlx_admin_reboot.path enabled?" if refused else
+                         "Check journalctl -u xlx_admin_reboot.service "
+                         "(locked in xlx_admin_keys?)."))
+        self.audit.write(w["user"], "reboot_result", "no_reboot")
+        try:
+            os.unlink(self.cfg.reboot_request)
+        except OSError:
+            pass
+
+    def _drop_reboot_state(self) -> None:
+        try:
+            os.unlink(self.cfg.reboot_state)
+        except OSError:
+            pass
+
+    def check_reboot_state(self) -> None:
+        """At start-up: report a reboot asked before this boot."""
+        try:
+            with open(self.cfg.reboot_state, encoding="utf-8") as fh:
+                state = json.load(fh)
+        except (OSError, ValueError):
+            return
+        chat = state.get("chat")
+        user = {"id": state.get("user"), "username": state.get("username")}
+        if not isinstance(chat, int) or chat not in self.cfg.admins:
+            self._drop_reboot_state()
+            return
+        if state.get("boot_id") and state.get("boot_id") == self.boot_id():
+            # same boot: the bot was only restarted; keep waiting a bit
+            age = time.time() - float(state.get("asked", 0))
+            if age < 180:
+                self.reboot_wait = {"chat": chat, "user": user,
+                                    "deadline": time.monotonic() + 180 - age}
+            else:
+                self._drop_reboot_state()
+                self.tg.send(chat, "\u274C The reboot asked {} ago did not "
+                             "happen.".format(human_duration(age)))
+                self.audit.write(user, "reboot_result", "no_reboot")
+            return
+        self._drop_reboot_state()
+        # give xlxd up to 90 s to come up after the boot
+        deadline = time.monotonic() + 90
+        st = self.xlx.unit_state()
+        while (st.get("ActiveState") != "active" and
+               time.monotonic() < deadline and not self.stop):
+            time.sleep(3)
+            st = self.xlx.unit_state()
+        took = time.time() - float(state.get("asked", time.time()))
+        up = self.system_uptime()
+        ok = st.get("ActiveState") == "active"
+        self.tg.send(chat, "{} <b>{}</b> is back after {} (up {}).\n{} {} "
+                     "{}".format(
+                         "\u2705" if ok else "\u26A0\ufe0f",
+                         esc(socket.gethostname()), human_duration(took),
+                         human_duration(up or 0),
+                         "\U0001F7E2" if ok else "\U0001F534",
+                         esc(self.cfg.service),
+                         esc(st.get("ActiveState", "?"))),
+                     )
+        self.audit.write(user, "reboot_result", "ok" if ok else "xlxd_down",
+                         "back after {}".format(human_duration(took)))
+
+    # ---- activity (audit log) -------------------------------------------
+
+    AUDIT_RE = re.compile(r"^(\S+) user=(\S+)(?: \(@(\S+)\))? action=(\S+)"
+                          r"(?: result=(\S+))?(?: detail=(.*))?$")
+    READ_ACTIONS = {"status", "logs", "server_status", "activity"}
+
+    def render_activity(self, back: Optional[str] = None,
+                        count: int = 15) -> str:
+        """Last changes made with the bot, from the audit log."""
+        lines = [self.header(self.crumbs(back, "Bot activity"),
+                             time.strftime("%H:%M:%S"))]
+        try:
+            with open(self.cfg.audit_log, encoding="utf-8",
+                      errors="replace") as fh:
+                raw = fh.readlines()[-2000:]
+        except OSError as exc:
+            return "\n".join(lines + ["Cannot read {}: {}".format(
+                esc(self.cfg.audit_log), esc(exc))])
+        items = []
+        for line in raw:
+            m = self.AUDIT_RE.match(line.rstrip("\n"))
+            if not m or m.group(4) in self.READ_ACTIONS:
+                continue
+            stamp, uid, uname, action, result, detail = m.groups()
+            when = stamp[8:10] + "/" + stamp[5:7] + " " + stamp[11:16]
+            who = "@" + uname if uname else uid
+            text = "{} {} {}{}".format(when, who, action,
+                                       " " + result if result else "")
+            if detail:
+                text += "\n    " + (detail if len(detail) <= 110
+                                    else detail[:109] + "\u2026")
+            items.append(text)
+        if not items:
+            lines.append("No changes recorded yet.")
+        else:
+            lines.append("Last {} of {} (newest last), from <code>{}</code>:"
+                         .format(min(count, len(items)), len(items),
+                                 esc(self.cfg.audit_log)))
+            body = "\n".join(items[-count:])
+            lines.append("<pre>{}</pre>".format(esc(body[-3300:])))
+        return "\n".join(lines)
+
+
     # ---- confirmations --------------------------------------------------
 
     def drop_pending_of(self, user: dict) -> None:
@@ -1970,6 +2308,9 @@ class AdminBot:
                          "\U0001F504 Restarting {}\u2026".format(
                              esc(self.cfg.service)))
             self.do_restart(user, p.chat_id, p.message_id, p.back)
+        elif p.kind == "reboot":
+            self.tg.answer_callback(cb_id, "Second confirmation")
+            self.ask_reboot_name(user, p)
         elif p.kind in ("config", "list"):
             self.tg.answer_callback(cb_id, "Writing\u2026")
             self.tg.edit(p.chat_id, p.message_id,

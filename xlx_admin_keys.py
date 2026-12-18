@@ -126,12 +126,15 @@ def row(n, key: xlx_ini.Key, ids: set, ini, changed: bool) -> str:
             value = "{} entries".format(len(lf.entries))
         except OSError:
             value = ""
+    elif key.section == "System":
+        value = key.help.lower()
     elif ini is not None:
         value = xlx_ini.shown(key, ini.value(key) if key.kind ==
                               xlx_ini.APIKEY else ini.effective(key))
     num = "{:>3}".format(n) if n is not None else "   "
     return "{} {}{} {}{} {:<34} {:<8} {}{}".format(
         num, color, mark, word, RESET, key.id,
+        "action" if key.section == "System" else
         "live" if key.live else "restart", value,
         "  " + AMBER + "*" + RESET if changed else "")
 

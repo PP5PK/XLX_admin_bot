@@ -18,12 +18,13 @@ button on every submenu:
 
 ```
 📡 XLX300 admin · Main menu
-[ 📊 Status ]
+[ 📊 Status ] [ 🖥 Server ]
 [ ⚙️ Service ] [ 📜 Logs ]
 [ 🛠 Configuration ] [ 📋 Lists ]
 
+Server        → [ 📊 Server status ] [ 🔁 Reboot server ]   [ ⬅️ Back ]
 Service       → [ 📊 Status ] [ 🔄 Restart ]   [ ⬅️ Back ]
-Logs          → [ 10 lines ] [ 20 lines ] [ 50 lines ]   [ ⬅️ Back ]
+Logs          → [ 10 lines ] [ 20 lines ] [ 50 lines ] [ 🧾 Bot activity ]   [ ⬅️ Back ]
 Configuration → [Reflector] [Network] [DPlus] [Ports] [YSF] [IMRS] [JSON] [Gain] [Files]
                 [ ↩️ Undo last change ]   [ ⬅️ Back ]
 Lists         → [ ✅ Whitelist ] [ ⛔ Blacklist ] [ 🔗 Interlink ] [ 📟 Terminal ]
@@ -41,6 +42,8 @@ The same actions can be typed as commands:
 | `/restart` | Restarts `xlxd.service` after a **Confirm restart** button |
 | `/config` | `xlxd.ini` settings, by section |
 | `/lists` | Whitelist, blacklist, interlink and terminal files |
+| `/server` | Server status and reboot |
+| `/activity` | Last changes made with the bot |
 | `/cancel` | Stop typing a value |
 | `/help` | List of commands |
 
@@ -48,6 +51,40 @@ The restart message says how many nodes and links will be disconnected. The butt
 valid for 60 s, only once, and only for the admin who asked. After the restart the bot
 reports the old and new PID and the `Starting xlxd` line of the log; if xlxd does not
 come back, it sends the log lines written since the request.
+
+## Server
+
+**Server status** shows the host name, uptime, load, memory, disk use of `/` and the state
+of `xlxd.service`.
+
+**Reboot server** asks twice:
+
+1. a **Confirm reboot** button, with what stops (the reflector, the monitor bot and this
+   bot) and how many nodes and links will be disconnected;
+2. the server name (for example `svrutz-dev`) typed as a message. Anything else, `/cancel`
+   or no answer within 60 s stops.
+
+The bot then drops `/run/xlx_admin_bot/reboot.request`; the root unit
+`xlx_admin_reboot.path` starts `xlx_admin_reboot.service`, whose condition deletes the
+request and checks that `SYSTEM.REBOOT` is allowed in `/etc/xlx_admin_bot.keys`, and runs
+`systemctl reboot`. Who asked is kept in `/var/lib/xlx_admin_bot/reboot.json`: when the
+bot starts after the boot, it tells that admin the server is back, after how long, and
+whether xlxd is running (it waits up to 90 s for it). If the server is still up 3 minutes
+after the request, the bot says the reboot did not happen.
+
+## Bot activity
+
+Every action is appended to `/var/log/xlx_admin_bot.log` (who, what, when, result) and also
+written to the service journal (`journalctl -u xlx_admin_bot | grep AUDIT`).
+**Logs › Bot activity** (or `/activity`) shows the last 15 changes made with the bot,
+newest last, without the read-only actions (status, logs):
+
+```
+17/12 23:51 @pp5pk config_result ok
+    YSF.DEFAULT_NODE_TX_FREQ: (default) -> 438500000 backup=xlxd.ini.20261217-235113
+17/12 23:53 @pp5pk list_result ok
+    blacklist add: + N0CALL backup=xlxd.blacklist.20261217-235321
+```
 
 ## Editing xlxd.ini
 
@@ -162,7 +199,8 @@ Number to switch, Enter to quit:
 ```
 
 The four lists are at the end, in a `[Lists]` section (`LISTS.WHITELIST`,
-`LISTS.BLACKLIST`, `LISTS.INTERLINK`, `LISTS.TERMINAL`), editable by default.
+`LISTS.BLACKLIST`, `LISTS.INTERLINK`, `LISTS.TERMINAL`), and the reboot in a `[System]`
+section (`SYSTEM.REBOOT`), all allowed by default.
 
 Type a number to switch that key between ✏️ editable and 🔒 locked (changes are marked
 `*`), `s` to review and save, Enter to quit. ⛔ keys (`JSON.APIKEY` and the `[Files]`
@@ -335,13 +373,14 @@ ln -sf /opt/xlx_admin_bot/xlx_admin_keys.py /usr/local/sbin/xlx_admin_keys
 cp /opt/xlx_admin_bot/xlx_admin_bot.service /etc/systemd/system/
 cp /opt/xlx_admin_bot/systemd/xlx_admin_restart.path /opt/xlx_admin_bot/systemd/xlx_admin_restart.service /etc/systemd/system/
 cp /opt/xlx_admin_bot/systemd/xlx_admin_apply.path /opt/xlx_admin_bot/systemd/xlx_admin_apply.service /etc/systemd/system/
+cp /opt/xlx_admin_bot/systemd/xlx_admin_reboot.path /opt/xlx_admin_bot/systemd/xlx_admin_reboot.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now xlx_admin_restart.path xlx_admin_apply.path xlx_admin_bot
+systemctl enable --now xlx_admin_restart.path xlx_admin_apply.path xlx_admin_reboot.path xlx_admin_bot
 journalctl -u xlx_admin_bot -f
 ```
 
-`xlx_admin_restart.service` and `xlx_admin_apply.service` are not enabled: the path units
-start them.
+`xlx_admin_restart.service`, `xlx_admin_apply.service` and `xlx_admin_reboot.service` are
+not enabled: the path units start them.
 
 ## Updating
 
@@ -353,6 +392,16 @@ systemctl restart xlx_admin_bot
 
 If a unit file changed in the update, copy it again and run `systemctl daemon-reload`
 before the restart. New settings are documented in `xlx_admin_bot.env.example`.
+
+**From 0.5 to 0.6 (server status, reboot, bot activity)**: after the pull, install the
+reboot units and restart the bot:
+
+```bash
+cp /opt/xlx_admin_bot/systemd/xlx_admin_reboot.path /opt/xlx_admin_bot/systemd/xlx_admin_reboot.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now xlx_admin_reboot.path
+systemctl restart xlx_admin_bot
+```
 
 **From 0.5.x to 0.5.3**: `git pull` and restart the bot.
 
@@ -417,8 +466,10 @@ All settings are environment variables in `/etc/xlx_admin_bot.env`.
 Actions: `status`, `logs`, `restart_requested`, `restart_confirmed`, `restart_cancelled`,
 `restart_expired`, `restart_result` (`ok`, `not_running`, `no_restart` or `failed`),
 `config_requested`, `config_confirmed`, `config_cancelled`, `config_expired`,
-`config_result` (`ok`, `refused`, `no_answer` or `failed`), and the same five
-`list_…` actions for the lists. A config line names the key, the old and new value and
+`config_result` (`ok`, `refused`, `no_answer` or `failed`), the same five
+`list_…` actions for the lists, `server_status`, and `reboot_requested`,
+`reboot_confirmed`, `reboot_cancelled`, `reboot_expired`, `reboot_result` (`ok`,
+`xlxd_down`, `no_reboot`, `failed`). A config line names the key, the old and new value and
 the backup file; a list line names the list and the removed (`-`) and added (`+`)
 entries.
 
@@ -439,6 +490,9 @@ entries.
   see `journalctl -u xlx_admin_apply.service`.
 - **"xlxd.ini changed on the server after the preview"**: someone edited the file between
   the preview and **Confirm**; open the key again.
+- **"The server did not reboot within 3 min"**: `systemctl status xlx_admin_reboot.path`
+  must be active; `journalctl -u xlx_admin_reboot.service` says if `SYSTEM.REBOOT` is
+  locked.
 - **"Everything is read-only"** in Configuration: `/etc/xlx_admin_bot.keys` must be
   `root:root`, mode 644.
 - **"No change made by the bot to undo"**: Undo only restores backups made by the bot.

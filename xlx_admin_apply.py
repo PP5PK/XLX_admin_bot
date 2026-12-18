@@ -50,6 +50,7 @@ import xlx_ini  # noqa: E402
 import xlx_lists  # noqa: E402
 
 REQUEST_FILE = "/run/xlx_admin_bot/apply.request"
+REBOOT_REQUEST = "/run/xlx_admin_bot/reboot.request"
 RESULT_FILE = "/run/xlx_admin_apply/result.json"
 BACKUP_DIR = "/var/backups/xlx_admin_bot"
 KEEP = 20
@@ -361,6 +362,26 @@ def apply_list(req: dict, lists_dir: str, backup_folder: str,
     }
 
 
+def reboot_check(request: str, policy_path: str) -> int:
+    """Removes the reboot request (so the path unit cannot loop) and says
+    whether /etc/xlx_admin_bot.keys allows SYSTEM.REBOOT: exit 0 = reboot,
+    exit 1 = skip (systemd ExecCondition)."""
+    _unlink(request)
+    try:
+        policy = xlx_ini.read_policy(policy_path)
+    except xlx_ini.PolicyError as exc:
+        log("reboot refused: {}".format(exc))
+        return 1
+    editable = (xlx_ini.default_editable() if policy is None
+                else policy - xlx_ini.HARD_LOCKED)
+    if "SYSTEM.REBOOT" not in editable:
+        log("reboot refused: SYSTEM.REBOOT is locked in {}".format(
+            policy_path))
+        return 1
+    log("reboot requested by xlx_admin_bot")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     # The defaults are the production paths; the options exist for tests.
@@ -370,7 +391,12 @@ def main() -> int:
     ap.add_argument("--backups", default=BACKUP_DIR)
     ap.add_argument("--policy", default=xlx_ini.POLICY_PATH)
     ap.add_argument("--lists", default=xlx_lists.LISTS_DIR)
+    ap.add_argument("--reboot-check", action="store_true",
+                    help="ExecCondition of xlx_admin_reboot.service")
+    ap.add_argument("--reboot-request", default=REBOOT_REQUEST)
     args = ap.parse_args()
+    if args.reboot_check:
+        return reboot_check(args.reboot_request, args.policy)
 
     req = {}
     try:

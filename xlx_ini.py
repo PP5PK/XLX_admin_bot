@@ -159,7 +159,12 @@ LIST_KEYS: List[Key] = [
         help="/xlxd/xlxd." + name)
     for name in ("whitelist", "blacklist", "interlink", "terminal")
 ]
-POLICY_KEYS: List[Key] = KEYS + LIST_KEYS
+# Actions on the whole server, switched in the same policy file
+SYSTEM_KEYS: List[Key] = [
+    Key("System", "REBOOT", "action", False, "", editable=True,
+        help="Reboot the server from the Server menu"),
+]
+POLICY_KEYS: List[Key] = KEYS + LIST_KEYS + SYSTEM_KEYS
 POLICY_BY_ID: Dict[str, Key] = {k.id: k for k in POLICY_KEYS}
 
 # Keys that must not be reset to the default (xlxd will not start without)
@@ -193,8 +198,8 @@ def parse_policy(text: str):
     "KEY" = editable, "-KEY" = read-only; a key added by a later version and
     not in the file yet gets its built-in default.
     Format 1 (0.4): only editable xlxd.ini keys were listed; anything not
-    listed is read-only, except the lists, which did not exist then and get
-    their built-in default."""
+    listed is read-only, except the lists and the system actions, which did
+    not exist then and get their built-in default."""
     allowed, denied, bad = set(), set(), []
     v2 = POLICY_FORMAT in text
     for line in text.splitlines():
@@ -209,7 +214,7 @@ def parse_policy(text: str):
             bad.append(item)
     ids = set(allowed)
     for key_id in default_editable() - denied - allowed:
-        if v2 or POLICY_BY_ID[key_id].section == "Lists":
+        if v2 or POLICY_BY_ID[key_id].section in ("Lists", "System"):
             ids.add(key_id)
     return ids, bad
 
