@@ -63,7 +63,7 @@ import xlx_ini  # noqa: E402
 import xlx_lists  # noqa: E402
 import xlx_apt  # noqa: E402
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 
 log = logging.getLogger("xlx_admin_bot")
 
@@ -863,7 +863,8 @@ class AdminBot:
         elif kind == "m" and rest in MENUS:
             text, rows = self.render_menu(rest)
             self.show(chat_id, message_id, prefix + text,
-                      (extra or []) + rows)
+                      (extra or []) + rows,
+                      "main" if rest == "main" else "nav")
         else:
             self.show(chat_id, message_id, prefix.rstrip(),
                       (extra or []) + self.back_row(target))
@@ -2280,8 +2281,9 @@ class AdminBot:
                                     "deadline": time.monotonic() + 180 - age}
             else:
                 self._drop_reboot_state()
-                self.tg.send(chat, "\u274C The reboot asked {} ago did not "
-                             "happen.".format(human_duration(age)))
+                self.show_after(chat, None, "m:main",
+                                "\u274C The reboot asked {} ago did not "
+                                "happen.".format(human_duration(age)))
                 self.audit.write(user, "reboot_result", "no_reboot")
             return
         self._drop_reboot_state()
@@ -2295,15 +2297,15 @@ class AdminBot:
         took = time.time() - float(state.get("asked", time.time()))
         up = self.system_uptime()
         ok = st.get("ActiveState") == "active"
-        self.tg.send(chat, "{} <b>{}</b> is back after {} (up {}).\n{} {} "
-                     "{}".format(
-                         "\u2705" if ok else "\u26A0\ufe0f",
-                         esc(socket.gethostname()), human_duration(took),
-                         human_duration(up or 0),
-                         "\U0001F7E2" if ok else "\U0001F534",
-                         esc(self.cfg.service),
-                         esc(st.get("ActiveState", "?"))),
-                     )
+        # with the main menu below, ready to go on
+        self.show_after(chat, None, "m:main",
+                        "{} <b>{}</b> is back after {} (up {}).\n{} {} {}"
+                        .format("\u2705" if ok else "\u26A0\ufe0f",
+                                esc(socket.gethostname()),
+                                human_duration(took), human_duration(up or 0),
+                                "\U0001F7E2" if ok else "\U0001F534",
+                                esc(self.cfg.service),
+                                esc(st.get("ActiveState", "?"))))
         self.audit.write(user, "reboot_result", "ok" if ok else "xlxd_down",
                          "back after {}".format(human_duration(took)))
 
