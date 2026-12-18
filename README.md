@@ -32,6 +32,13 @@ Lists         → [ ✅ Whitelist ] [ ⛔ Blacklist ] [ 🔗 Interlink ] [ 📟 
 Status / logs screens → [ 🔁 Refresh ] [ ⬅️ Back ]
 ```
 
+**Idle screens go back to the main menu**: a menu, a picker or a result left without a
+tap for 60 s turns back into the main menu; reading screens (XLX Status, Server status,
+Logs, Bot activity) after 5 minutes. Every tap restarts the count. Confirmations, typed
+values and the reboot name keep their own time limits and are never interrupted. Only the
+newest menu message of the chat is followed. Set `ADMIN_MENU_IDLE_SECONDS` /
+`ADMIN_READ_IDLE_SECONDS` (`0` = off).
+
 The same actions can be typed as commands:
 
 | Command | What it does |
@@ -403,6 +410,8 @@ systemctl enable --now xlx_admin_reboot.path
 systemctl restart xlx_admin_bot
 ```
 
+**From 0.6.x to 0.6.2**: `git pull` and restart the bot.
+
 **From 0.5.x to 0.5.3**: `git pull` and restart the bot.
 
 **From 0.4 to 0.5 (lists)**: `git pull` and restart the bot; no new unit or command. The
@@ -449,6 +458,8 @@ All settings are environment variables in `/etc/xlx_admin_bot.env`.
 | `ADMIN_APPLY_WAIT_SECONDS` | `20` | How long to wait for the helper |
 | `ADMIN_RELOAD_WATCH_SECONDS` | `240` | How long to wait for xlxd to re-read the file |
 | `ADMIN_INPUT_SECONDS` | `120` | How long the bot waits for a typed value |
+| `ADMIN_MENU_IDLE_SECONDS` | `60` | Idle time before a menu goes back to the main menu (`0` = off) |
+| `ADMIN_READ_IDLE_SECONDS` | `300` | Same for status, logs and activity screens (`0` = off) |
 | `XLX_LISTS_DIR` | `/xlxd` | Folder the bot reads the lists from (the helper always writes `/xlxd`) |
 | `XLX_POLICY_PATH` | `/etc/xlx_admin_bot.keys` | Policy file the bot reads (the helper always reads `/etc/xlx_admin_bot.keys`) |
 

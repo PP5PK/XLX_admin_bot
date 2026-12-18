@@ -62,7 +62,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import xlx_ini  # noqa: E402
 import xlx_lists  # noqa: E402
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 
 log = logging.getLogger("xlx_admin_bot")
 
@@ -139,6 +139,8 @@ class Config:
     lists_dir: str
     reboot_request: str
     reboot_state: str
+    menu_idle: float
+    read_idle: float
     apply_request: str
     apply_result: str
     backup_dir: str
@@ -195,6 +197,9 @@ class Config:
                                "/run/xlx_admin_bot/reboot.request"),
             reboot_state=get("ADMIN_REBOOT_STATE",
                              "/var/lib/xlx_admin_bot/reboot.json"),
+            # Idle time before a screen goes back to the main menu (0 = off)
+            menu_idle=float(get("ADMIN_MENU_IDLE_SECONDS", "60")),
+            read_idle=float(get("ADMIN_READ_IDLE_SECONDS", "300")),
             apply_request=get("ADMIN_APPLY_REQUEST",
                               "/run/xlx_admin_bot/apply.request"),
             apply_result=get("ADMIN_APPLY_RESULT",
@@ -619,6 +624,7 @@ class AdminBot:
         self.awaiting: Dict[int, AwaitInput] = {}
         self.watches: List[ReloadWatch] = []
         self.reboot_wait: Optional[dict] = None   # reboot asked, not seen yet
+        self.screens: Dict[int, dict] = {}        # newest menu per chat
         self.stop = False
         self.started_wall = time.time()
         self.offset = self._load_offset()
@@ -662,7 +668,9 @@ class AdminBot:
         while not self.stop:
             # Poll in short steps while something has to be checked
             busy = (self.watches or self.pending or self.awaiting or
-                    self.reboot_wait)
+                    self.reboot_wait or
+                    any(sc["kind"] != "main" and sc["buttons"]
+                        for sc in self.screens.values()))
             payload = {"timeout": 10 if busy else 50,
                        "allowed_updates": ["message", "callback_query"]}
             if self.offset is not None:
@@ -689,6 +697,7 @@ class AdminBot:
             self.expire_input()
             self.check_watches()
             self.check_reboot_wait()
+            self.check_idle()
         except Exception:  # noqa: BLE001
             log.exception("Error in housekeeping")
 
@@ -736,18 +745,67 @@ class AdminBot:
     # ---- output helpers -------------------------------------------------
 
     def show(self, chat_id: int, message_id: Optional[int], text: str,
-             buttons: Optional[list] = None) -> Optional[int]:
-        """Edits the menu message in place, or sends a new one."""
+             buttons: Optional[list] = None,
+             kind: str = "nav") -> Optional[int]:
+        """Edits the menu message in place, or sends a new one.
+        kind: "main" (main menu), "nav" (menus, pickers, results) or "read"
+        (status, logs...), for the idle return to the main menu."""
         if message_id is not None:
             res = self.tg.edit(chat_id, message_id, text, buttons)
             if res and (res.get("ok") or
                         "not modified" in res.get("description", "")):
+                self.touch(chat_id, message_id, kind, bool(buttons))
                 return message_id
             # the message is gone or too old to edit: send a new one
         res = self.tg.send(chat_id, text, buttons=buttons)
         if res and res.get("ok"):
-            return res["result"]["message_id"]
+            mid = res["result"]["message_id"]
+            self.touch(chat_id, mid, kind, bool(buttons))
+            return mid
         return None
+
+    def edit(self, chat_id: int, message_id: int, text: str,
+             buttons: Optional[list] = None, kind: str = "nav"):
+        """tg.edit that also restarts the idle timer of that screen."""
+        res = self.tg.edit(chat_id, message_id, text, buttons)
+        self.touch(chat_id, message_id, kind, bool(buttons))
+        return res
+
+    # ---- idle return to the main menu -----------------------------------
+
+    def touch(self, chat_id: int, message_id: int, kind: str,
+              has_buttons: bool) -> None:
+        """Remembers the newest menu message of a chat and when it last
+        changed. Only that message returns to the main menu when idle."""
+        current = self.screens.get(chat_id)
+        if current and current["message_id"] != message_id and \
+                not has_buttons:
+            return  # a plain notice elsewhere does not move the menu
+        self.screens[chat_id] = {"message_id": message_id, "kind": kind,
+                                 "buttons": has_buttons,
+                                 "last": time.monotonic()}
+
+    def check_idle(self) -> None:
+        now = time.monotonic()
+        for chat_id, sc in list(self.screens.items()):
+            if sc["kind"] == "main" or not sc["buttons"]:
+                continue
+            idle = self.cfg.read_idle if sc["kind"] == "read" \
+                else self.cfg.menu_idle
+            if idle <= 0 or now - sc["last"] < idle:
+                continue
+            # leave alone what has its own timeout
+            if any(p.chat_id == chat_id for p in self.pending.values()) or \
+                    any(w.chat_id == chat_id
+                        for w in self.awaiting.values()):
+                continue
+            text, rows = self.render_menu("main")
+            res = self.tg.edit(chat_id, sc["message_id"], text, rows)
+            if res and (res.get("ok") or
+                        "not modified" in res.get("description", "")):
+                self.touch(chat_id, sc["message_id"], "main", True)
+            else:
+                del self.screens[chat_id]  # deleted or too old to edit
 
     def header(self, crumbs: List[str], suffix: str = "") -> str:
         """'📡 XLX300 admin · Main menu › Service › Status · 18:55:29'"""
@@ -816,7 +874,8 @@ class AdminBot:
     def show_menu(self, chat_id: int, message_id: Optional[int],
                   menu_id: str = "main") -> None:
         text, rows = self.render_menu(menu_id)
-        self.show(chat_id, message_id, text, rows)
+        self.show(chat_id, message_id, text, rows,
+                  "main" if menu_id == "main" else "nav")
 
     # ---- commands typed in the chat -------------------------------------
 
@@ -905,7 +964,8 @@ class AdminBot:
             self.audit.write(user, "status", change=False)
             self.show(chat_id, message_id, self.render_status(back),
                       self.back_row(back or "main",
-                                    "a:status:-:{}".format(back or "-")))
+                                    "a:status:-:{}".format(back or "-")),
+                      kind="read")
         elif action == "logs":
             n = int(arg) if arg.isdigit() else self.cfg.logs_default
             n = max(1, min(n, self.cfg.logs_max))
@@ -916,7 +976,8 @@ class AdminBot:
                 self.log_text("Last {} lines of {}".format(
                     n, self.cfg.service), self.xlx.journal(n))
             self.show(chat_id, message_id, text, self.back_row(
-                back or "main", "a:logs:{}:{}".format(n, back or "-")))
+                back or "main", "a:logs:{}:{}".format(n, back or "-")),
+                kind="read")
         elif action == "restart":
             self.start_restart(user, chat_id, message_id,
                                "m:" + (back or "main"))
@@ -924,14 +985,16 @@ class AdminBot:
             self.audit.write(user, "server_status", change=False)
             self.show(chat_id, message_id, self.render_server(back),
                       self.back_row(back or "main",
-                                    "a:server:-:{}".format(back or "-")))
+                                    "a:server:-:{}".format(back or "-")),
+                      kind="read")
         elif action == "reboot":
             self.start_reboot(user, chat_id, message_id,
                               "m:" + (back or "main"))
         elif action == "activity":
             self.show(chat_id, message_id, self.render_activity(back),
                       self.back_row(back or "main",
-                                    "a:activity:-:{}".format(back or "-")))
+                                    "a:activity:-:{}".format(back or "-")),
+                      kind="read")
 
     def render_status(self, back: Optional[str] = None) -> str:
         st = self.xlx.unit_state()
@@ -1153,19 +1216,19 @@ class AdminBot:
         for uid, w in list(self.awaiting.items()):
             if now >= w.expires:
                 del self.awaiting[uid]
-                self.tg.edit(w.chat_id, w.message_id,
+                self.edit(w.chat_id, w.message_id,
                              "\u231B No value received, nothing was "
                              "changed.", self.back_row(w.back))
 
     def on_typed_value(self, user: dict, chat_id: int, w: AwaitInput,
                        text: str) -> None:
         if w.option:
-            self.tg.edit(w.chat_id, w.message_id,
+            self.edit(w.chat_id, w.message_id,
                          "{} Value received.".format(EDIT))
             self.terminal_value(user, chat_id, None, w, text)
             return
         if w.list_name:
-            self.tg.edit(w.chat_id, w.message_id,
+            self.edit(w.chat_id, w.message_id,
                          "{} Entry received.".format(EDIT))
             self.preview_list_change(
                 user, chat_id, None, w.list_name,
@@ -1175,7 +1238,7 @@ class AdminBot:
         if key is None:
             return
         # The prompt message stops asking; the preview comes as a new one
-        self.tg.edit(w.chat_id, w.message_id,
+        self.edit(w.chat_id, w.message_id,
                      "{} Value for <code>{}</code> received.".format(
                          EDIT, esc(key.name)))
         self.preview_change(user, chat_id, None, key, "set", text)
@@ -1344,7 +1407,7 @@ class AdminBot:
                 request[name] = data[name]
         done = self.back_row(p.back)
         if self.cfg.dry_run:
-            self.tg.edit(p.chat_id, p.message_id,
+            self.edit(p.chat_id, p.message_id,
                          "[dry-run] Would ask xlx_admin_apply for: "
                          "{}".format(esc(json.dumps(
                              {k: v for k, v in request.items()
@@ -1358,14 +1421,14 @@ class AdminBot:
                 json.dump(request, fh)
             os.replace(tmp, self.cfg.apply_request)
         except OSError as exc:
-            self.tg.edit(p.chat_id, p.message_id,
+            self.edit(p.chat_id, p.message_id,
                          "\u274C Cannot write the request: {}".format(
                              esc(exc)), done)
             self.audit.write(user, p.kind + "_result", "failed", str(exc))
             return
         result = self.wait_result(req_id)
         if result is None:
-            self.tg.edit(p.chat_id, p.message_id,
+            self.edit(p.chat_id, p.message_id,
                          "\u274C No answer from the helper within {:.0f} s. "
                          "Is xlx_admin_apply.path enabled?".format(
                              self.cfg.apply_wait), done)
@@ -1373,7 +1436,7 @@ class AdminBot:
                              data["summary"])
             return
         if not result.get("ok"):
-            self.tg.edit(p.chat_id, p.message_id,
+            self.edit(p.chat_id, p.message_id,
                          "\u274C Not written: {}".format(
                              esc(result.get("error", "?"))), done)
             self.audit.write(user, p.kind + "_result", "refused",
@@ -2095,7 +2158,7 @@ class AdminBot:
         self.awaiting[user["id"]] = AwaitInput(
             p.chat_id, p.message_id,
             time.monotonic() + self.cfg.confirm_timeout, mode="reboot")
-        self.tg.edit(p.chat_id, p.message_id,
+        self.edit(p.chat_id, p.message_id,
                      "{}\n\U0001F510 <b>Step 2 of 2</b>: send the server "
                      "name <code>{}</code> as a message to reboot.\nAnything "
                      "else, /cancel or {:.0f} s without an answer stops."
@@ -2110,11 +2173,11 @@ class AdminBot:
         if time.monotonic() >= w.expires or text.strip() != host:
             why = ("too late" if time.monotonic() >= w.expires
                    else "the name does not match")
-            self.tg.edit(w.chat_id, w.message_id,
+            self.edit(w.chat_id, w.message_id,
                          "Reboot not done: {}.".format(why), back)
             self.audit.write(user, "reboot_cancelled", detail=why)
             return
-        self.tg.edit(w.chat_id, w.message_id,
+        self.edit(w.chat_id, w.message_id,
                      "\U0001F501 Rebooting <b>{}</b>\u2026 I will tell you "
                      "when it is back.".format(esc(host)))
         self.audit.write(user, "reboot_confirmed", detail=host)
@@ -2125,7 +2188,7 @@ class AdminBot:
                  "chat": chat_id, "asked": time.time(),
                  "boot_id": self.boot_id()}
         if self.cfg.dry_run:
-            self.tg.edit(chat_id, message_id, "[dry-run] Would write {} and "
+            self.edit(chat_id, message_id, "[dry-run] Would write {} and "
                          "{}; the root unit would reboot the server.".format(
                              esc(self.cfg.reboot_state),
                              esc(self.cfg.reboot_request)),
@@ -2144,7 +2207,7 @@ class AdminBot:
                     os.fsync(fh.fileno())
                 os.replace(tmp, path)
         except OSError as exc:
-            self.tg.edit(chat_id, message_id, "\u274C Cannot write the reboot "
+            self.edit(chat_id, message_id, "\u274C Cannot write the reboot "
                          "request: {}".format(esc(exc)),
                          self.back_row("m:server"))
             self.audit.write(user, "reboot_result", "failed", str(exc))
@@ -2280,7 +2343,7 @@ class AdminBot:
         for nonce, p in list(self.pending.items()):
             if now - p.created > self.cfg.confirm_timeout:
                 del self.pending[nonce]
-                self.tg.edit(p.chat_id, p.message_id,
+                self.edit(p.chat_id, p.message_id,
                              "\u231B Not confirmed in time, nothing was "
                              "done.", self.back_row(p.back))
                 self.audit.write(p.user, "{}_expired".format(p.kind))
@@ -2295,7 +2358,7 @@ class AdminBot:
         del self.pending[nonce]
         if kind == "n":
             self.tg.answer_callback(cb_id, "Cancelled")
-            self.tg.edit(p.chat_id, p.message_id,
+            self.edit(p.chat_id, p.message_id,
                          "Cancelled, nothing was done.",
                          self.back_row(p.back))
             self.audit.write(user, "{}_cancelled".format(p.kind))
@@ -2304,7 +2367,7 @@ class AdminBot:
                          detail=p.data.get("summary", ""))
         if p.kind == "restart":
             self.tg.answer_callback(cb_id, "Restarting\u2026")
-            self.tg.edit(p.chat_id, p.message_id,
+            self.edit(p.chat_id, p.message_id,
                          "\U0001F504 Restarting {}\u2026".format(
                              esc(self.cfg.service)))
             self.do_restart(user, p.chat_id, p.message_id, p.back)
@@ -2313,7 +2376,7 @@ class AdminBot:
             self.ask_reboot_name(user, p)
         elif p.kind in ("config", "list"):
             self.tg.answer_callback(cb_id, "Writing\u2026")
-            self.tg.edit(p.chat_id, p.message_id,
+            self.edit(p.chat_id, p.message_id,
                          "\u23F3 Writing {}\u2026".format(
                              "xlxd.ini" if p.kind == "config" else
                              xlx_lists.LISTS[p.data["list"]].filename))
@@ -2351,7 +2414,7 @@ class AdminBot:
         before = self.xlx.unit_state()
         asked = time.time()
         if self.cfg.dry_run:
-            self.tg.edit(chat_id, message_id,
+            self.edit(chat_id, message_id,
                          "[dry-run] Would write {} and wait for {} to "
                          "restart.".format(esc(self.cfg.request_file),
                                            esc(self.cfg.service)),
@@ -2361,7 +2424,7 @@ class AdminBot:
         try:
             self.xlx.request_restart(user)
         except OSError as exc:
-            self.tg.edit(chat_id, message_id,
+            self.edit(chat_id, message_id,
                          "\u274C Cannot write the restart request: "
                          "{}".format(esc(exc)), done_buttons)
             self.audit.write(user, "restart_result", "failed",
@@ -2384,7 +2447,7 @@ class AdminBot:
             text = ("\u274C No restart seen within {:.0f} s. Is "
                     "xlx_admin_restart.path enabled?".format(
                         self.cfg.restart_wait))
-        self.tg.edit(chat_id, message_id, text, done_buttons)
+        self.edit(chat_id, message_id, text, done_buttons)
         self.audit.write(user, "restart_result", result,
                          "pid {} -> {}".format(before.get("MainPID", "?"),
                                                after.get("MainPID", "?")))
