@@ -62,7 +62,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import xlx_ini  # noqa: E402
 import xlx_lists  # noqa: E402
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 log = logging.getLogger("xlx_admin_bot")
 
@@ -473,7 +473,7 @@ MENUS: Dict[str, dict] = {
         "title": "Main menu",
         "parent": None,
         "rows": [
-            [("\U0001F4CA Status", "a:status:-:main"),
+            [("\U0001F4CA XLX Status", "a:status:-:main"),
              ("\U0001F5A5 Server", "m:server")],
             [("\u2699\ufe0f Service", "m:service"),
              ("\U0001F4DC Logs", "m:logs")],
@@ -485,7 +485,7 @@ MENUS: Dict[str, dict] = {
         "title": "Service",
         "parent": "main",
         "rows": [
-            [("\U0001F4CA Status", "a:status:-:service"),
+            [("\U0001F4CA XLX Status", "a:status:-:service"),
              ("\U0001F504 Restart", "a:restart:-:service")],
         ],
     },
@@ -936,7 +936,7 @@ class AdminBot:
     def render_status(self, back: Optional[str] = None) -> str:
         st = self.xlx.unit_state()
         xml = self.xlx.xml_summary()
-        lines = [self.header(self.crumbs(back, "Status"),
+        lines = [self.header(self.crumbs(back, "XLX Status"),
                              time.strftime("%H:%M:%S"))]
         if "_error" in st:
             lines.append("\u26A0\ufe0f systemctl: " + esc(st["_error"]))

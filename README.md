@@ -18,12 +18,12 @@ button on every submenu:
 
 ```
 📡 XLX300 admin · Main menu
-[ 📊 Status ] [ 🖥 Server ]
+[ 📊 XLX Status ] [ 🖥 Server ]
 [ ⚙️ Service ] [ 📜 Logs ]
 [ 🛠 Configuration ] [ 📋 Lists ]
 
 Server        → [ 📊 Server status ] [ 🔁 Reboot server ]   [ ⬅️ Back ]
-Service       → [ 📊 Status ] [ 🔄 Restart ]   [ ⬅️ Back ]
+Service       → [ 📊 XLX Status ] [ 🔄 Restart ]   [ ⬅️ Back ]
 Logs          → [ 10 lines ] [ 20 lines ] [ 50 lines ] [ 🧾 Bot activity ]   [ ⬅️ Back ]
 Configuration → [Reflector] [Network] [DPlus] [Ports] [YSF] [IMRS] [JSON] [Gain] [Files]
                 [ ↩️ Undo last change ]   [ ⬅️ Back ]
