@@ -1,9 +1,10 @@
 # Runs as root. xlx_admin_apply.py only takes an operation from the request
-# (set / default / undo); it recomputes and validates the new xlxd.ini itself
-# and only touches the keys marked editable in xlx_ini.py.
+# (set / default / undo, list_add / list_edit / list_remove / list_undo); it
+# recomputes and validates the new file itself, only writes /xlxd/xlxd.ini and
+# the four list files in /xlxd, and only what /etc/xlx_admin_bot.keys allows.
 # /opt/xlx_admin_bot must stay owned by root: this unit runs its code.
 [Unit]
-Description=Apply xlxd.ini changes requested by xlx_admin_bot
+Description=Apply xlxd.ini and list changes requested by xlx_admin_bot
 
 [Service]
 Type=oneshot

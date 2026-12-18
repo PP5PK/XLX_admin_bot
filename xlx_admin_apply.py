@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """
-xlx_admin_apply.py - Root helper that writes xlxd.ini for xlx_admin_bot.
+xlx_admin_apply.py - Root helper that writes xlxd.ini and the list files
+(xlxd.whitelist, .blacklist, .interlink, .terminal) for xlx_admin_bot.
 
 Started by systemd (xlx_admin_apply.path -> xlx_admin_apply.service) when the
 unprivileged bot drops a request file. It never takes file content from the
 bot: the request only names an operation, and this helper recomputes the new
-file itself with xlx_ini.py, so the allow-list of editable keys and the
-validation are enforced here, as root.
+file itself with xlx_ini.py / xlx_lists.py, so the allow-list of editable
+keys and lists (/etc/xlx_admin_bot.keys) and the validation are enforced
+here, as root.
 
 Operations
   set      SECTION.KEY = value      (editable keys only, validated; the
                                     list is /etc/xlx_admin_bot.keys)
   default  comment SECTION.KEY out  (xlxd falls back to main.h)
   undo     restore the newest backup made by this helper
+  list_add / list_edit / list_remove / list_undo
+           the same for one entry of a list file (fixed paths in /xlxd)
 
 Every write:
   * is refused if xlxd.ini changed since the bot read it (sha256 "base")
@@ -41,6 +45,7 @@ from datetime import datetime
 # the unit keeps the current directory and the environment out of the path.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import xlx_ini  # noqa: E402
+import xlx_lists  # noqa: E402
 
 REQUEST_FILE = "/run/xlx_admin_bot/apply.request"
 RESULT_FILE = "/run/xlx_admin_apply/result.json"
@@ -48,8 +53,16 @@ BACKUP_DIR = "/var/backups/xlx_admin_bot"
 KEEP = 20
 MAX_REQUEST = 4096
 
-BACKUP_RE = re.compile(r"^xlxd\.ini\.(\d{8}-\d{6})(?:-\d+)?$")
-EXTRA_RE = re.compile(r"^xlxd\.ini\.\d{8}-\d{6}(?:-\d+)?\.(undo|restored)$")
+STAMP = r"\d{8}-\d{6}(?:-\d+)?"
+
+
+def backup_re(base: str):
+    return re.compile(r"^{}\.{}$".format(re.escape(base), STAMP))
+
+
+def extra_re(base: str):
+    return re.compile(r"^{}\.{}\.(undo|restored)$".format(re.escape(base),
+                                                         STAMP))
 
 
 class ApplyError(Exception):
@@ -146,16 +159,17 @@ def backup_dir_ok(folder: str) -> None:
         raise ApplyError("{} must be a folder owned by root".format(folder))
 
 
-def make_backup(folder: str, data: bytes, suffix: str = "") -> str:
+def make_backup(folder: str, data: bytes, suffix: str = "",
+                base: str = "xlxd.ini") -> str:
     """Writes a dated copy (mode 640, group of the folder). Returns the name."""
     backup_dir_ok(folder)
     gid = os.stat(folder).st_gid
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    name = "xlxd.ini." + stamp
+    name = "{}.{}".format(base, stamp)
     n = 0
     while os.path.lexists(os.path.join(folder, name + suffix)):
         n += 1
-        name = "xlxd.ini.{}-{}".format(stamp, n)
+        name = "{}.{}-{}".format(base, stamp, n)
     name += suffix
     path = os.path.join(folder, name)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -169,17 +183,18 @@ def make_backup(folder: str, data: bytes, suffix: str = "") -> str:
     return name
 
 
-def list_backups(folder: str):
+def list_backups(folder: str, base: str = "xlxd.ini"):
     """Undo stack, newest first (only plain dated backups)."""
+    regex = backup_re(base)
     try:
-        names = [n for n in os.listdir(folder) if BACKUP_RE.match(n)]
+        names = [n for n in os.listdir(folder) if regex.match(n)]
     except OSError:
         return []
     return sorted(names, reverse=True)
 
 
-def prune(folder: str) -> None:
-    for regex in (BACKUP_RE, EXTRA_RE):
+def prune(folder: str, base: str = "xlxd.ini") -> None:
+    for regex in (backup_re(base), extra_re(base)):
         names = sorted((n for n in os.listdir(folder) if regex.match(n)),
                        reverse=True)
         for name in names[KEEP:]:
@@ -191,8 +206,11 @@ def prune(folder: str) -> None:
 # --------------------------------------------------------------------------
 
 def apply(req: dict, ini_path: str, backup_folder: str,
-          policy_path: str = xlx_ini.POLICY_PATH) -> dict:
+          policy_path: str = xlx_ini.POLICY_PATH,
+          lists_dir: str = xlx_lists.LISTS_DIR) -> dict:
     op = str(req.get("op", ""))
+    if op.startswith("list_"):
+        return apply_list(req, lists_dir, backup_folder, policy_path)
     base = str(req.get("base", ""))
     with open(ini_path, "rb") as fh:
         data = fh.read()
@@ -260,6 +278,86 @@ def apply(req: dict, ini_path: str, backup_folder: str,
     }
 
 
+def apply_list(req: dict, lists_dir: str, backup_folder: str,
+               policy_path: str) -> dict:
+    op = str(req.get("op", ""))[5:]
+    name = str(req.get("list", ""))
+    if name not in xlx_lists.LISTS:
+        raise ApplyError("unknown list {!r}".format(name))
+    ldef = xlx_lists.LISTS[name]
+    try:
+        policy = xlx_ini.read_policy(policy_path)
+    except xlx_ini.PolicyError as exc:
+        raise ApplyError(str(exc))
+    editable = (xlx_ini.default_editable() if policy is None
+                else policy - xlx_ini.HARD_LOCKED)
+    if ldef.policy_id not in editable:
+        raise ApplyError("the {} is read-only from Telegram".format(
+            ldef.title.lower()))
+    path = xlx_lists.path_of(name, lists_dir)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    old_mtime = os.stat(path).st_mtime
+    if xlx_ini.sha256(data) != str(req.get("base", "")):
+        raise ApplyError("{} changed on the server after the preview; "
+                         "nothing was written, open the list again".format(
+                             ldef.filename))
+    before = xlx_lists.ListFile(name, data.decode("utf-8", errors="replace"))
+    if before.text.encode("utf-8") != data:
+        raise ApplyError("{} is not valid UTF-8; edit it by hand".format(
+            ldef.filename))
+    restored = None
+    if op in ("add", "edit", "remove"):
+        try:
+            index = int(req.get("index", -1))
+        except (TypeError, ValueError):
+            raise ApplyError("bad entry number")
+        expected = req.get("expected")
+        try:
+            text, _r, _a = xlx_lists.plan(
+                before, op, str(req.get("value", "")), index,
+                None if expected is None else str(expected))
+        except xlx_lists.ListError as exc:
+            raise ApplyError(str(exc))
+        backup = make_backup(backup_folder, data, base=ldef.filename)
+    elif op == "undo":
+        stack = list_backups(backup_folder, ldef.filename)
+        wanted = str(req.get("backup", ""))
+        if not stack or wanted != stack[0]:
+            raise ApplyError("the newest backup changed; open Undo again")
+        with open(os.path.join(backup_folder, wanted), "rb") as fh:
+            text = fh.read().decode("utf-8", errors="replace")
+        if text == before.text:
+            raise ApplyError("the backup is the same as the list")
+        if not text.endswith("\n"):
+            text += "\n"
+        backup = make_backup(backup_folder, data, suffix=".undo",
+                             base=ldef.filename)
+        restored = wanted
+    else:
+        raise ApplyError("unknown operation {!r}".format(op))
+
+    removed, added = xlx_lists.diff_entries(
+        before, xlx_lists.ListFile(name, text))
+    atomic_write(path, text, old_mtime)
+    if restored:
+        os.replace(os.path.join(backup_folder, restored),
+                   os.path.join(backup_folder, restored + ".restored"))
+    prune(backup_folder, ldef.filename)
+    return {
+        "ok": True,
+        "op": "list_" + op,
+        "list": name,
+        "backup": backup,
+        "restored": restored,
+        "removed": removed,
+        "added": added,
+        "changes": [],
+        "restart": False,
+        "sha256": xlx_ini.sha256(text.encode("utf-8")),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     # The defaults are the production paths; the options exist for tests.
@@ -268,15 +366,21 @@ def main() -> int:
     ap.add_argument("--ini", default=xlx_ini.INI_PATH)
     ap.add_argument("--backups", default=BACKUP_DIR)
     ap.add_argument("--policy", default=xlx_ini.POLICY_PATH)
+    ap.add_argument("--lists", default=xlx_lists.LISTS_DIR)
     args = ap.parse_args()
 
     req = {}
     try:
         req = read_request(args.request)
-        result = apply(req, args.ini, args.backups, args.policy)
-        log("applied {} for user {}: {}".format(
-            result["op"], req.get("user"),
-            "; ".join("{} {} -> {}".format(*c) for c in result["changes"])))
+        result = apply(req, args.ini, args.backups, args.policy, args.lists)
+        if result["op"].startswith("list_"):
+            detail = "{}: -{} +{}".format(result["list"], result["removed"],
+                                          result["added"])
+        else:
+            detail = "; ".join("{} {} -> {}".format(*c)
+                               for c in result["changes"])
+        log("applied {} for user {}: {}".format(result["op"], req.get("user"),
+                                                detail))
     except ApplyError as exc:
         if str(exc) == "no request":
             return 0

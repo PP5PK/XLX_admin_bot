@@ -148,6 +148,17 @@ for _k in KEYS:
     if _k.section not in SECTIONS:
         SECTIONS.append(_k.section)
 
+# The four list files are switched on and off in the same policy file
+# (LISTS.WHITELIST...). They are not xlxd.ini keys: KEYS above is only for
+# xlxd.ini, POLICY_KEYS is what the policy can name.
+LIST_KEYS: List[Key] = [
+    Key("Lists", name.upper(), "list", True, "", editable=True,
+        help="/xlxd/xlxd." + name)
+    for name in ("whitelist", "blacklist", "interlink", "terminal")
+]
+POLICY_KEYS: List[Key] = KEYS + LIST_KEYS
+POLICY_BY_ID: Dict[str, Key] = {k.id: k for k in POLICY_KEYS}
+
 # Keys that must not be reset to the default (xlxd will not start without)
 NO_DEFAULT = {"REFLECTOR.CALLSIGN"}
 
@@ -165,20 +176,38 @@ class PolicyError(Exception):
 
 
 def default_editable() -> set:
-    return {k.id for k in KEYS if k.editable and k.id not in HARD_LOCKED}
+    return {k.id for k in POLICY_KEYS
+            if k.editable and k.id not in HARD_LOCKED}
+
+
+POLICY_FORMAT = "# policy-format: 2"
 
 
 def parse_policy(text: str):
-    """(set of key ids, list of unknown or locked entries)."""
-    ids, bad = set(), []
+    """(set of editable key ids, list of unknown or locked entries).
+
+    Format 2 (written by xlx_admin_keys since 0.5): every key is listed,
+    "KEY" = editable, "-KEY" = read-only; a key added by a later version and
+    not in the file yet gets its built-in default.
+    Format 1 (0.4): only editable xlxd.ini keys were listed; anything not
+    listed is read-only, except the lists, which did not exist then and get
+    their built-in default."""
+    allowed, denied, bad = set(), set(), []
+    v2 = POLICY_FORMAT in text
     for line in text.splitlines():
         item = line.split("#", 1)[0].strip().upper()
         if not item:
             continue
-        if item in KEY_BY_ID and item not in HARD_LOCKED:
-            ids.add(item)
+        target = denied if item.startswith("-") else allowed
+        item = item.lstrip("-").strip()
+        if item in POLICY_BY_ID and item not in HARD_LOCKED:
+            target.add(item)
         else:
             bad.append(item)
+    ids = set(allowed)
+    for key_id in default_editable() - denied - allowed:
+        if v2 or POLICY_BY_ID[key_id].section == "Lists":
+            ids.add(key_id)
     return ids, bad
 
 
@@ -214,19 +243,20 @@ def editable_ids(path: str = POLICY_PATH, check_owner: bool = True) -> set:
 
 def render_policy(ids: set) -> str:
     """Policy file text, in the order of KEYS, grouped by section."""
-    out = ["# xlx_admin_bot: keys of /xlxd/xlxd.ini that can be changed from",
-           "# Telegram, one SECTION.KEY per line. Edit with xlx_admin_keys.",
-           "# Keys not listed are read-only. JSON.APIKEY and the [Files] paths",
-           "# can never be made editable."]
+    out = ["# xlx_admin_bot: keys of /xlxd/xlxd.ini and lists of /xlxd that can",
+           "# be changed from Telegram. Edit with xlx_admin_keys.",
+           "# KEY = editable, -KEY = read-only. JSON.APIKEY and the [Files]",
+           "# paths can never be made editable.",
+           POLICY_FORMAT]
     section = None
-    for k in KEYS:
-        if k.id not in ids or k.id in HARD_LOCKED:
+    for k in POLICY_KEYS:
+        if k.id in HARD_LOCKED:
             continue
         if k.section != section:
             section = k.section
             out.append("")
             out.append("# [{}]".format(section))
-        out.append(k.id)
+        out.append(k.id if k.id in ids else "-" + k.id)
     return "\n".join(out) + "\n"
 
 

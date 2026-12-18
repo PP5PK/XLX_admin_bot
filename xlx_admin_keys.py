@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-xlx_admin_keys - Chooses which xlxd.ini keys can be changed from Telegram.
+xlx_admin_keys - Chooses which xlxd.ini keys and which lists of /xlxd can be
+changed from Telegram.
 
 Edits the policy file /etc/xlx_admin_bot.keys used by xlx_admin_bot and by
-its root helper. It does not change xlxd.ini itself: values are changed from
-the bot's Configuration menu.
+its root helper. It does not change xlxd.ini or the lists themselves: that is
+done from the bot's Configuration and Lists menus.
 
 Usage (as root):
   xlx_admin_keys                  interactive: numbered list, type a number
@@ -15,8 +16,8 @@ Usage (as root):
   xlx_admin_keys deny KEY...      make keys read-only
   xlx_admin_keys reset            back to the built-in list
 
-KEY is SECTION.KEY (YSF.AUTOLINK_MODULE) or just KEY when it is unique
-(DSCP_VALUE). JSON.APIKEY and the [Files] paths are always read-only.
+KEY is SECTION.KEY (YSF.AUTOLINK_MODULE, LISTS.INTERLINK) or just KEY when
+it is unique (DSCP_VALUE, WHITELIST). JSON.APIKEY and the [Files] paths are always read-only.
 The bot re-reads the file every time, no restart is needed.
 
 Only the Python standard library is used.
@@ -28,6 +29,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import xlx_ini  # noqa: E402
+import xlx_lists  # noqa: E402
 
 # Accessible blue / amber, no red/green; plain text when not a terminal
 TTY = sys.stdout.isatty()
@@ -88,9 +90,9 @@ def save(path: str, ids: set) -> None:
 
 def resolve(name: str) -> xlx_ini.Key:
     name = name.strip().upper()
-    if name in xlx_ini.KEY_BY_ID:
-        return xlx_ini.KEY_BY_ID[name]
-    matches = [k for k in xlx_ini.KEYS if k.name == name]
+    if name in xlx_ini.POLICY_BY_ID:
+        return xlx_ini.POLICY_BY_ID[name]
+    matches = [k for k in xlx_ini.POLICY_KEYS if k.name == name]
     if len(matches) == 1:
         return matches[0]
     if matches:
@@ -118,7 +120,13 @@ def row(n, key: xlx_ini.Key, ids: set, ini, changed: bool) -> str:
     else:
         mark, word, color = LOCK, "locked  ", AMBER
     value = ""
-    if ini is not None:
+    if key.section == "Lists":
+        try:
+            lf = xlx_lists.ListFile.load(key.name.lower())
+            value = "{} entries".format(len(lf.entries))
+        except OSError:
+            value = ""
+    elif ini is not None:
         value = xlx_ini.shown(key, ini.value(key) if key.kind ==
                               xlx_ini.APIKEY else ini.effective(key))
     num = "{:>3}".format(n) if n is not None else "   "
@@ -132,7 +140,7 @@ def print_table(ids: set, ini, original: set, numbered: bool) -> list:
     """Prints the keys; returns the list of keys by number."""
     order = []
     section = None
-    for key in xlx_ini.KEYS:
+    for key in xlx_ini.POLICY_KEYS:
         if key.section != section:
             section = key.section
             print("\n[{}]".format(section))
@@ -188,8 +196,8 @@ def cmd_interactive(args) -> None:
     original = set(ids)
     ini = current_values(args.ini)
     while True:
-        print("\n{}Keys of {} that can be changed from Telegram{}".format(
-            BLUE, args.ini, RESET))
+        print("\n{}Keys of {} and lists that can be changed from Telegram{}"
+              .format(BLUE, args.ini, RESET))
         if not exists:
             print("(no {} yet: showing the built-in list)".format(args.policy))
         order = print_table(ids, ini, original, numbered=True)

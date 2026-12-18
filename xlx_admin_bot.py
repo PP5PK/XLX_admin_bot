@@ -8,6 +8,8 @@ Commands (private chat only, authorised Telegram ids only):
   /logs [n]      last n lines of the xlxd journal (default 20, max 50)
   /restart       restart xlxd.service after a "Confirm" button
   /config        xlxd.ini by section; editable keys can be changed
+  /lists         whitelist, blacklist, interlink, terminal: add, edit,
+                 remove, undo
   /cancel        stop typing a value
 
 The menu is one message that is edited in place as the admin moves through
@@ -54,8 +56,9 @@ from typing import Dict, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import xlx_ini  # noqa: E402
+import xlx_lists  # noqa: E402
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 log = logging.getLogger("xlx_admin_bot")
 
@@ -129,6 +132,7 @@ class Config:
     logs_max: int
     ini_path: str
     policy_path: str
+    lists_dir: str
     apply_request: str
     apply_result: str
     backup_dir: str
@@ -179,6 +183,7 @@ class Config:
             ini_path=get("XLX_INI_PATH", xlx_ini.INI_PATH),
             # Read-only here too; the helper always reads the default path
             policy_path=get("XLX_POLICY_PATH", xlx_ini.POLICY_PATH),
+            lists_dir=get("XLX_LISTS_DIR", xlx_lists.LISTS_DIR),
             apply_request=get("ADMIN_APPLY_REQUEST",
                               "/run/xlx_admin_bot/apply.request"),
             apply_result=get("ADMIN_APPLY_RESULT",
@@ -442,6 +447,11 @@ class ConsoleTelegram:
 #   c:i:<Section>:<KEY>              ask for a typed value
 #   c:d:<Section>:<KEY>              preview "back to default"
 #   c:u                              preview "undo the last change"
+#   l:v:<list>:<page>                show a list
+#   l:a:<list>                       add an entry (typed)
+#   l:s:<list>:<e|r>:<page>          pick the entry to edit / remove
+#   l:e:<list>:<n> / l:r:<list>:<n>  edit (typed) / remove entry n
+#   l:u:<list>                       undo the last change of a list
 #   y:<nonce> / n:<nonce>            confirm / cancel a pending action
 # A "Back" button to the parent is added to every static menu.
 MENUS: Dict[str, dict] = {
@@ -452,7 +462,8 @@ MENUS: Dict[str, dict] = {
             [("\U0001F4CA Status", "a:status:-:main")],
             [("\u2699\ufe0f Service", "m:service"),
              ("\U0001F4DC Logs", "m:logs")],
-            [("\U0001F6E0 Configuration", "m:config")],
+            [("\U0001F6E0 Configuration", "m:config"),
+             ("\U0001F4CB Lists", "m:lists")],
         ],
     },
     "service": {
@@ -469,6 +480,16 @@ MENUS: Dict[str, dict] = {
         "rows": [
             [("10 lines", "a:logs:10:logs"), ("20 lines", "a:logs:20:logs"),
              ("50 lines", "a:logs:50:logs")],
+        ],
+    },
+    "lists": {
+        "title": "Lists",
+        "parent": "main",
+        "rows": [
+            [(xlx_lists.LISTS[n].icon + " " + xlx_lists.LISTS[n].title,
+              "l:v:{}:0".format(n)) for n in xlx_lists.ORDER[:2]],
+            [(xlx_lists.LISTS[n].icon + " " + xlx_lists.LISTS[n].title,
+              "l:v:{}:0".format(n)) for n in xlx_lists.ORDER[2:]],
         ],
     },
     # rows are built from xlx_ini.SECTIONS in AdminBot.render_menu()
@@ -516,21 +537,34 @@ class Pending:
 
 @dataclass
 class AwaitInput:
-    """An admin was asked to type the new value of a key."""
-    section: str
-    key: str
+    """An admin was asked to type a value: an xlxd.ini key (section, key)
+    or a list entry (list_name; index -1 = new entry)."""
     chat_id: int
     message_id: int
     expires: float
+    section: str = ""
+    key: str = ""
+    list_name: str = ""
+    index: int = -1
+    expected: str = ""
+
+    @property
+    def back(self) -> str:
+        if self.list_name:
+            return "l:v:{}:0".format(self.list_name)
+        return "c:k:{}:{}".format(self.section, self.key)
 
 
 @dataclass
 class ReloadWatch:
-    """Waiting for xlxd to re-read xlxd.ini after a live change."""
+    """Waiting for xlxd to report it re-read a file after a change."""
     chat_id: int
     since: float
     deadline: float
-    keys: List[str]
+    label: str          # "xlxd.ini", "the whitelist"...
+    pattern: str        # journal line that confirms the reload
+    notes: str          # journal lines worth showing (regex)
+    detail: str         # what is now in use
 
 
 class AdminBot:
@@ -541,6 +575,7 @@ class AdminBot:
         "/logs [n] - last n log lines (default {}, max {})\n"
         "/restart - restart the reflector (asks for confirmation)\n"
         "/config - xlxd.ini settings\n"
+        "/lists - whitelist, blacklist, interlink, terminal\n"
         "/cancel - stop typing a value\n"
         "/help - this message")
 
@@ -629,6 +664,8 @@ class AdminBot:
             {"command": "logs", "description": "Last reflector log lines"},
             {"command": "restart", "description": "Restart the reflector"},
             {"command": "config", "description": "xlxd.ini settings"},
+            {"command": "lists", "description": "Whitelist, blacklist, "
+                                                "interlink, terminal"},
             {"command": "cancel", "description": "Stop typing a value"},
             {"command": "help", "description": "Help"},
         ]
@@ -737,13 +774,13 @@ class AdminBot:
         if cmd == "/cancel":
             self.show(chat_id, None, "Nothing to cancel." if not waiting
                       else "Cancelled, nothing was changed.",
-                      self.back_row("c:k:{}:{}".format(waiting.section,
-                                                       waiting.key)
-                                    if waiting else "main"))
+                      self.back_row(waiting.back if waiting else "main"))
         elif cmd in ("/start", "/menu"):
             self.show_menu(chat_id, None, "main")
         elif cmd == "/config":
             self.show_menu(chat_id, None, "config")
+        elif cmd == "/lists":
+            self.show_menu(chat_id, None, "lists")
         elif cmd == "/help":
             self.show(chat_id, None, self.HELP.format(
                 VERSION, self.cfg.logs_default, self.cfg.logs_max),
@@ -786,6 +823,8 @@ class AdminBot:
                             back)
         elif kind == "c":
             self.on_config_button(user, chat_id, message_id, rest)
+        elif kind == "l":
+            self.on_list_button(user, chat_id, message_id, rest)
 
     # ---- actions --------------------------------------------------------
 
@@ -1015,8 +1054,8 @@ class AdminBot:
     def ask_value(self, user: dict, chat_id: int, message_id: Optional[int],
                   key: xlx_ini.Key) -> None:
         self.awaiting[user["id"]] = AwaitInput(
-            key.section, key.name, chat_id, message_id,
-            time.monotonic() + self.cfg.input_timeout)
+            chat_id, message_id, time.monotonic() + self.cfg.input_timeout,
+            section=key.section, key=key.name)
         text = ("{}\n{} Send the new value of <code>{}</code> as a "
                 "message.\nValid: {}\nWaiting {:.0f} s. /cancel to stop."
                 .format(self.header(section_crumbs(key.section) +
@@ -1034,12 +1073,17 @@ class AdminBot:
                 del self.awaiting[uid]
                 self.tg.edit(w.chat_id, w.message_id,
                              "\u231B No value received, nothing was "
-                             "changed.",
-                             self.back_row("c:k:{}:{}".format(w.section,
-                                                              w.key)))
+                             "changed.", self.back_row(w.back))
 
     def on_typed_value(self, user: dict, chat_id: int, w: AwaitInput,
                        text: str) -> None:
+        if w.list_name:
+            self.tg.edit(w.chat_id, w.message_id,
+                         "{} Entry received.".format(EDIT))
+            self.preview_list_change(
+                user, chat_id, None, w.list_name,
+                "add" if w.index < 0 else "edit", text, w.index, w.expected)
+            return
         key = xlx_ini.find_key(w.section, w.key)
         if key is None:
             return
@@ -1207,7 +1251,8 @@ class AdminBot:
         req_id = secrets.token_hex(8)
         request = {"id": req_id, "user": user.get("id"), "op": data["op"],
                    "base": data["base"]}
-        for name in ("section", "key", "value", "backup"):
+        for name in ("section", "key", "value", "backup", "list", "index",
+                     "expected"):
             if name in data:
                 request[name] = data[name]
         done = self.back_row(p.back)
@@ -1217,7 +1262,7 @@ class AdminBot:
                          "{}".format(esc(json.dumps(
                              {k: v for k, v in request.items()
                               if k != "base"}))), done)
-            self.audit.write(user, "config_result", "dry-run",
+            self.audit.write(user, p.kind + "_result", "dry-run",
                              data["summary"])
             return
         try:
@@ -1229,7 +1274,7 @@ class AdminBot:
             self.tg.edit(p.chat_id, p.message_id,
                          "\u274C Cannot write the request: {}".format(
                              esc(exc)), done)
-            self.audit.write(user, "config_result", "failed", str(exc))
+            self.audit.write(user, p.kind + "_result", "failed", str(exc))
             return
         result = self.wait_result(req_id)
         if result is None:
@@ -1237,16 +1282,19 @@ class AdminBot:
                          "\u274C No answer from the helper within {:.0f} s. "
                          "Is xlx_admin_apply.path enabled?".format(
                              self.cfg.apply_wait), done)
-            self.audit.write(user, "config_result", "no_answer",
+            self.audit.write(user, p.kind + "_result", "no_answer",
                              data["summary"])
             return
         if not result.get("ok"):
             self.tg.edit(p.chat_id, p.message_id,
                          "\u274C Not written: {}".format(
                              esc(result.get("error", "?"))), done)
-            self.audit.write(user, "config_result", "refused",
+            self.audit.write(user, p.kind + "_result", "refused",
                              "{} ({})".format(data["summary"],
                                               result.get("error", "")))
+            return
+        if data["op"].startswith("list_"):
+            self.report_list_result(p, result)
             return
         changes = result.get("changes", [])
         lines = ["\u2705 <b>xlxd.ini saved</b>"]
@@ -1266,18 +1314,19 @@ class AdminBot:
         if live:
             lines.append("\u23F3 xlxd re-reads the file within 3 min; I "
                          "will tell you when it does.")
-            self.watches = [w for w in self.watches
-                            if w.chat_id != p.chat_id]
-            self.watches.append(ReloadWatch(
+            self.add_watch(ReloadWatch(
                 p.chat_id, time.time() - 1,
-                time.monotonic() + self.cfg.reload_watch, live))
+                time.monotonic() + self.cfg.reload_watch, "xlxd.ini",
+                r"Config: reloading",
+                r"Config: (line \d+ ignored|.* changed to .*still using)",
+                ", ".join(live) + " in use"))
         if result.get("restart"):
             lines.append("\U0001F504 <b>Restart needed</b> for the change "
                          "to take effect.")
             rows.append([("\U0001F504 Restart now", "a:restart:-:config")])
         self.tg.edit(p.chat_id, p.message_id, "\n".join(lines),
                      rows + done)
-        self.audit.write(user, "config_result", "ok", "{} backup={}".format(
+        self.audit.write(user, p.kind + "_result", "ok", "{} backup={}".format(
             "; ".join("{}: {} -> {}".format(*c) for c in changes) or
             data["summary"], result.get("backup", "")))
 
@@ -1295,21 +1344,29 @@ class AdminBot:
                 return result
         return None
 
+    def add_watch(self, watch: ReloadWatch) -> None:
+        """One watch per chat and file; a newer change replaces it."""
+        self.watches = [w for w in self.watches
+                        if (w.chat_id, w.label) != (watch.chat_id,
+                                                    watch.label)]
+        self.watches.append(watch)
+
     def check_watches(self) -> None:
-        """Reports when xlxd re-read xlxd.ini after a live change."""
+        """Reports when xlxd re-read a file after a change."""
         for w in list(self.watches):
             text = self.xlx.journal(0, since=w.since)
             lines = text.splitlines()
             idx = next((i for i, line in enumerate(lines)
-                        if "Config: reloading" in line), None)
+                        if re.search(w.pattern, line)), None)
             if idx is not None:
                 self.watches.remove(w)
-                after = lines[idx:]
-                notes = [line for line in after
-                         if re.search(r"Config: (line \d+ ignored|.* "
-                                      r"changed to .*still using)", line)]
-                msg = "\U0001F501 xlxd re-read xlxd.ini: {} in use.".format(
-                    ", ".join(w.keys))
+                notes = [line for line in lines[idx:]
+                         if w.notes and re.search(w.notes, line)]
+                m = re.search(w.pattern, lines[idx])
+                count = ", {} loaded".format(m.group(1)) \
+                    if m and m.groups() else ""
+                msg = "\U0001F501 xlxd re-read {}{}: {}.".format(
+                    esc(w.label), count, esc(w.detail))
                 if notes:
                     msg += "\n" + self.log_text("xlxd reported",
                                                 "\n".join(notes[-10:]),
@@ -1320,8 +1377,331 @@ class AdminBot:
             elif time.monotonic() >= w.deadline:
                 self.watches.remove(w)
                 self.tg.send(w.chat_id, "\u26A0\ufe0f xlxd did not report "
-                             "re-reading xlxd.ini in {:.0f} min. Check "
-                             "/logs.".format(self.cfg.reload_watch / 60))
+                             "re-reading {} in time. Check /logs.".format(
+                                 esc(w.label)))
+
+    # ---- lists ----------------------------------------------------------
+
+    LIST_PAGE = 15
+
+    def list_editable(self, name: str) -> bool:
+        return xlx_lists.LISTS[name].policy_id in self.editable()
+
+    def load_list(self, name: str):
+        """(ListFile, None) or (None, error text)."""
+        path = xlx_lists.path_of(name, self.cfg.lists_dir)
+        try:
+            return xlx_lists.ListFile.load(name, self.cfg.lists_dir), None
+        except PermissionError:
+            return None, "Cannot read {} (permission denied).".format(path)
+        except OSError as exc:
+            return None, "Cannot read {}: {}".format(path, exc)
+
+    @staticmethod
+    def list_crumbs(name: str, leaf: str = "") -> List[str]:
+        crumbs = menu_path("lists") + [xlx_lists.LISTS[name].title]
+        return crumbs + ([leaf] if leaf else [])
+
+    def on_list_button(self, user: dict, chat_id: int,
+                       message_id: Optional[int], rest: str) -> None:
+        parts = rest.split(":")
+        op = parts[0]
+        name = parts[1] if len(parts) > 1 else ""
+        if name not in xlx_lists.LISTS:
+            self.show_menu(chat_id, message_id, "lists")
+            return
+
+        def num(i, default=0):
+            try:
+                return int(parts[i])
+            except (IndexError, ValueError):
+                return default
+
+        if op == "v":
+            self.show_list(chat_id, message_id, name, num(2))
+        elif op == "a":
+            self.ask_list_value(user, chat_id, message_id, name, -1)
+        elif op == "s":
+            self.pick_entry(chat_id, message_id, name,
+                            parts[2] if len(parts) > 2 else "e", num(3))
+        elif op == "e":
+            self.ask_list_value(user, chat_id, message_id, name, num(2, -1))
+        elif op == "r":
+            self.preview_list_change(user, chat_id, message_id, name,
+                                     "remove", "", num(2, -1))
+        elif op == "u":
+            self.preview_list_undo(user, chat_id, message_id, name)
+        else:
+            self.show_list(chat_id, message_id, name, 0)
+
+    @classmethod
+    def page_buttons(cls, total: int, page: int, data: str) -> list:
+        """◀️ / ▶️ row; data has a {} for the page number."""
+        pages = max(1, (total + cls.LIST_PAGE - 1) // cls.LIST_PAGE)
+        row = []
+        if page > 0:
+            row.append(("\u25C0\ufe0f", data.format(page - 1)))
+        if pages > 1:
+            row.append(("{}/{}".format(page + 1, pages), data.format(page)))
+        if page < pages - 1:
+            row.append(("\u25B6\ufe0f", data.format(page + 1)))
+        return [row] if row else []
+
+    def show_list(self, chat_id: int, message_id: Optional[int], name: str,
+                  page: int = 0) -> None:
+        ldef = xlx_lists.LISTS[name]
+        lf, err = self.load_list(name)
+        lines = [self.header(self.list_crumbs(name)), esc(ldef.help),
+                 "<code>{}</code>".format(esc(xlx_lists.path_of(
+                     name, self.cfg.lists_dir)))]
+        if err:
+            self.show(chat_id, message_id, "\n".join(lines + [esc(err)]),
+                      self.back_row("m:lists"))
+            return
+        total = len(lf.entries)
+        pages = max(1, (total + self.LIST_PAGE - 1) // self.LIST_PAGE)
+        page = max(0, min(page, pages - 1))
+        lines.append("")
+        if not total:
+            lines.append("<i>(no entries)</i>")
+        start = page * self.LIST_PAGE
+        for i, e in enumerate(lf.entries[start:start + self.LIST_PAGE],
+                              start=start + 1):
+            warn = lf.problems(e)
+            lines.append("{}. <code>{}</code>{}".format(
+                i, esc(e.text),
+                "\n    \u26A0\ufe0f " + esc(warn) if warn else ""))
+        lines.append("\n{} {}".format(
+            plural(total, "entry", "entries"),
+            "\u00b7 applies within {} s, no restart".format(ldef.reload)))
+        rows = []
+        if self.list_editable(name):
+            row = [("\u2795 Add", "l:a:" + name)]
+            if total:
+                row += [("{} Edit".format(EDIT),
+                         "l:s:{}:e:{}".format(name, page)),
+                        ("\u2796 Remove", "l:s:{}:r:{}".format(name, page))]
+            rows.append(row)
+            rows.append([("\u21A9\ufe0f Undo last change", "l:u:" + name)])
+        else:
+            lines.append("{} Read-only from Telegram, see xlx_admin_keys on "
+                         "the server.".format(LOCK))
+        rows += self.page_buttons(total, page, "l:v:" + name + ":{}")
+        rows += self.back_row("m:lists",
+                              refresh="l:v:{}:{}".format(name, page))
+        self.show(chat_id, message_id, "\n".join(lines), rows)
+
+    def pick_entry(self, chat_id: int, message_id: Optional[int], name: str,
+                   mode: str, page: int = 0) -> None:
+        lf, err = self.load_list(name)
+        if err or not self.list_editable(name):
+            self.show_list(chat_id, message_id, name, page)
+            return
+        what = "edit" if mode == "e" else "remove"
+        total = len(lf.entries)
+        pages = max(1, (total + self.LIST_PAGE - 1) // self.LIST_PAGE)
+        page = max(0, min(page, pages - 1))
+        start = page * self.LIST_PAGE
+        rows = []
+        for i, e in enumerate(lf.entries[start:start + self.LIST_PAGE],
+                              start=start):
+            label = e.text if len(e.text) <= 40 else e.text[:39] + "\u2026"
+            rows.append([("{}. {}".format(i + 1, label),
+                          "l:{}:{}:{}".format("e" if mode == "e" else "r",
+                                              name, i))])
+        rows += self.page_buttons(total, page,
+                                  "l:s:" + name + ":" + mode + ":{}")
+        rows += self.back_row("l:v:{}:{}".format(name, page))
+        self.show(chat_id, message_id, "{}\nWhich entry do you want to "
+                  "{}?".format(self.header(self.list_crumbs(
+                      name, what.capitalize())), what), rows)
+
+    def ask_list_value(self, user: dict, chat_id: int,
+                       message_id: Optional[int], name: str,
+                       index: int) -> None:
+        ldef = xlx_lists.LISTS[name]
+        if not self.list_editable(name):
+            self.show_list(chat_id, message_id, name)
+            return
+        expected = ""
+        if index >= 0:
+            lf, err = self.load_list(name)
+            if err or index >= len(lf.entries):
+                self.show_list(chat_id, message_id, name)
+                return
+            expected = lf.entries[index].text
+        self.awaiting[user["id"]] = AwaitInput(
+            chat_id, message_id, time.monotonic() + self.cfg.input_timeout,
+            list_name=name, index=index, expected=expected)
+        lines = [self.header(self.list_crumbs(
+            name, "Add" if index < 0 else "Edit"))]
+        if index >= 0:
+            lines.append("Entry {} now: <code>{}</code>".format(
+                index + 1, esc(expected)))
+            lines.append("{} Send the new entry as a message (tap the entry "
+                         "above to copy it).".format(EDIT))
+        else:
+            lines.append("{} Send the new entry as a message.".format(EDIT))
+        lines.append("Format: <code>{}</code>".format(esc(ldef.fmt)))
+        lines.append("Waiting {:.0f} s. /cancel to stop.".format(
+            self.cfg.input_timeout))
+        self.show(chat_id, message_id, "\n".join(lines),
+                  [[("Cancel", "l:v:{}:0".format(name))]])
+
+    def preview_list_change(self, user: dict, chat_id: int,
+                            message_id: Optional[int], name: str, op: str,
+                            value: str = "", index: int = -1,
+                            expected: Optional[str] = None) -> None:
+        ldef = xlx_lists.LISTS[name]
+        back = "l:v:{}:0".format(name)
+        verb = {"add": "Add", "edit": "Edit", "remove": "Remove"}[op]
+        crumbs = self.list_crumbs(name, verb)
+        if not self.list_editable(name):
+            self.show(chat_id, message_id, "{}\n{} The {} is read-only from "
+                      "Telegram.".format(self.header(crumbs), LOCK,
+                                         ldef.title.lower()),
+                      self.back_row(back))
+            return
+        lf, err = self.load_list(name)
+        if err:
+            self.show(chat_id, message_id, self.header(crumbs) + "\n" +
+                      esc(err), self.back_row(back))
+            return
+        if expected is None and 0 <= index < len(lf.entries):
+            expected = lf.entries[index].text
+        try:
+            _text, removed, added = xlx_lists.plan(lf, op, value, index,
+                                                   expected)
+        except xlx_lists.ListError as exc:
+            rows = []
+            if op in ("add", "edit"):
+                rows.append([("{} Type again".format(EDIT),
+                              "l:{}:{}{}".format(
+                                  "a" if op == "add" else "e", name,
+                                  "" if op == "add" else ":{}".format(index)))])
+            self.show(chat_id, message_id, "{}\n\u274C {}".format(
+                self.header(crumbs), esc(exc)), rows + self.back_row(back))
+            return
+        diff = ["- " + r for r in removed] + ["+ " + a for a in added]
+        lines = [self.header(crumbs),
+                 "\u26A0\ufe0f <b>{} {} the {}?</b>".format(
+                     verb, "entry {} of".format(index + 1)
+                     if op != "add" else "to", ldef.title.lower()),
+                 "<pre>{}</pre>".format(esc("\n".join(diff)))]
+        for w in xlx_lists.warnings(name, lf, removed, added):
+            lines.append("\u2757 " + esc(w))
+        lines.append("xlxd re-reads the list within {} s, no restart. A "
+                     "backup is made first. This button expires in {:.0f} s."
+                     .format(ldef.reload, self.cfg.confirm_timeout))
+        nonce = secrets.token_hex(8)
+        mid = self.show(chat_id, message_id, "\n".join(lines),
+                        [[("\u2705 Confirm", "y:" + nonce),
+                          ("Cancel", "n:" + nonce)]])
+        if mid is None:
+            return
+        self.drop_pending_of(user)
+        data = {"op": "list_" + op, "list": name, "base": lf.digest,
+                "summary": "{} {}: {}".format(
+                    name, op, "; ".join(diff))}
+        if op in ("add", "edit"):
+            data["value"] = added[0]
+        if op in ("edit", "remove"):
+            data["index"] = index
+            data["expected"] = expected
+        self.pending[nonce] = Pending(nonce, "list", user, chat_id, mid,
+                                      back, data)
+        self.audit.write(user, "list_requested", detail=data["summary"])
+
+    def preview_list_undo(self, user: dict, chat_id: int,
+                          message_id: Optional[int], name: str) -> None:
+        ldef = xlx_lists.LISTS[name]
+        back = "l:v:{}:0".format(name)
+        crumbs = self.list_crumbs(name, "Undo")
+        lf, err = self.load_list(name)
+        if not self.list_editable(name):
+            err = err or "The {} is read-only from Telegram.".format(
+                ldef.title.lower())
+        newest = None
+        if not err:
+            regex = re.compile(r"{}\.\d{{8}}-\d{{6}}(?:-\d+)?".format(
+                re.escape(ldef.filename)))
+            try:
+                names = sorted((n for n in os.listdir(self.cfg.backup_dir)
+                                if regex.fullmatch(n)), reverse=True)
+                newest = names[0] if names else None
+            except OSError as exc:
+                err = "Cannot list {}: {}".format(self.cfg.backup_dir, exc)
+        if err or newest is None:
+            self.show(chat_id, message_id, "{}\n{}".format(
+                self.header(crumbs),
+                esc(err or "No change made by the bot to undo.")),
+                self.back_row(back))
+            return
+        try:
+            with open(os.path.join(self.cfg.backup_dir, newest), "rb") as fh:
+                old = xlx_lists.ListFile(name, fh.read().decode(
+                    "utf-8", errors="replace"))
+        except OSError as exc:
+            self.show(chat_id, message_id, "{}\nCannot read {}: {}".format(
+                self.header(crumbs), esc(newest), esc(exc)),
+                self.back_row(back))
+            return
+        removed, added = xlx_lists.diff_entries(lf, old)
+        stamp = re.search(r"(\d{8})-(\d{6})", newest).groups()
+        lines = [self.header(crumbs),
+                 "Backup made before the last change, {}-{}-{} {}:{}:{}"
+                 .format(stamp[0][:4], stamp[0][4:6], stamp[0][6:],
+                         stamp[1][:2], stamp[1][2:4], stamp[1][4:])]
+        if old.text == lf.text:
+            lines.append("It is the same as the list now: nothing to undo.")
+            self.show(chat_id, message_id, "\n".join(lines),
+                      self.back_row(back))
+            return
+        diff = ["- " + r for r in removed] + ["+ " + a for a in added]
+        lines.append("\u26A0\ufe0f <b>Restore it?</b>")
+        lines.append("<pre>{}</pre>".format(esc("\n".join(diff) or
+                                                "(only comments differ)")))
+        for w in xlx_lists.warnings(name, lf, removed, added):
+            lines.append("\u2757 " + esc(w))
+        lines.append("The list now is backed up first. This button expires "
+                     "in {:.0f} s.".format(self.cfg.confirm_timeout))
+        nonce = secrets.token_hex(8)
+        mid = self.show(chat_id, message_id, "\n".join(lines),
+                        [[("\u2705 Confirm undo", "y:" + nonce),
+                          ("Cancel", "n:" + nonce)]])
+        if mid is None:
+            return
+        self.drop_pending_of(user)
+        data = {"op": "list_undo", "list": name, "backup": newest,
+                "base": lf.digest,
+                "summary": "{} undo {}: {}".format(name, newest,
+                                                   "; ".join(diff))}
+        self.pending[nonce] = Pending(nonce, "list", user, chat_id, mid,
+                                      back, data)
+        self.audit.write(user, "list_requested", detail=data["summary"])
+
+    def report_list_result(self, p: Pending, result: dict) -> None:
+        name = p.data["list"]
+        ldef = xlx_lists.LISTS[name]
+        diff = ["- " + r for r in result.get("removed", [])] + \
+            ["+ " + a for a in result.get("added", [])]
+        lines = ["\u2705 <b>{} saved</b>".format(esc(ldef.filename)),
+                 "<pre>{}</pre>".format(esc("\n".join(diff) or
+                                            "(only comments changed)")),
+                 "Backup: <code>{}</code>".format(
+                     esc(result.get("backup", "?"))),
+                 "\u23F3 xlxd re-reads it within {} s; I will tell you when "
+                 "it does.".format(ldef.reload)]
+        self.add_watch(ReloadWatch(
+            p.chat_id, time.time() - 1,
+            time.monotonic() + max(3 * ldef.reload, 60),
+            "the " + ldef.title.lower(), ldef.log_re,
+            r"Gatekeeper: .*(skipping|invalid)" if name == "interlink"
+            else "", "new list in use"))
+        self.tg.edit(p.chat_id, p.message_id, "\n".join(lines),
+                     self.back_row(p.back))
+        self.audit.write(p.user, "list_result", "ok", "{} backup={}".format(
+            p.data["summary"], result.get("backup", "")))
 
     # ---- confirmations --------------------------------------------------
 
@@ -1364,10 +1744,12 @@ class AdminBot:
                          "\U0001F504 Restarting {}\u2026".format(
                              esc(self.cfg.service)))
             self.do_restart(user, p.chat_id, p.message_id, p.back)
-        elif p.kind == "config":
+        elif p.kind in ("config", "list"):
             self.tg.answer_callback(cb_id, "Writing\u2026")
             self.tg.edit(p.chat_id, p.message_id,
-                         "\u23F3 Writing xlxd.ini\u2026")
+                         "\u23F3 Writing {}\u2026".format(
+                             "xlxd.ini" if p.kind == "config" else
+                             xlx_lists.LISTS[p.data["list"]].filename))
             self.apply_config(p)
 
     # ---- restart --------------------------------------------------------

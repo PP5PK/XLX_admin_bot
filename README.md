@@ -20,12 +20,14 @@ button on every submenu:
 📡 XLX300 admin · Main menu
 [ 📊 Status ]
 [ ⚙️ Service ] [ 📜 Logs ]
-[ 🛠 Configuration ]
+[ 🛠 Configuration ] [ 📋 Lists ]
 
 Service       → [ 📊 Status ] [ 🔄 Restart ]   [ ⬅️ Back ]
 Logs          → [ 10 lines ] [ 20 lines ] [ 50 lines ]   [ ⬅️ Back ]
 Configuration → [Reflector] [Network] [DPlus] [Ports] [YSF] [IMRS] [JSON] [Gain] [Files]
                 [ ↩️ Undo last change ]   [ ⬅️ Back ]
+Lists         → [ ✅ Whitelist ] [ ⛔ Blacklist ] [ 🔗 Interlink ] [ 📟 Terminal ]
+  a list      → [ ➕ Add ] [ ✏️ Edit ] [ ➖ Remove ]  [ ↩️ Undo last change ]
 Status / logs screens → [ 🔁 Refresh ] [ ⬅️ Back ]
 ```
 
@@ -38,6 +40,7 @@ The same actions can be typed as commands:
 | `/logs [n]` | Last `n` lines of the xlxd journal (default 20, max 50) |
 | `/restart` | Restarts `xlxd.service` after a **Confirm restart** button |
 | `/config` | `xlxd.ini` settings, by section |
+| `/lists` | Whitelist, blacklist, interlink and terminal files |
 | `/cancel` | Stop typing a value |
 | `/help` | List of commands |
 
@@ -80,10 +83,42 @@ Built-in list (used until you change it with `xlx_admin_keys`, see below):
 | `[Gain]` | the four gains (live) | |
 | `[Files]` | | all paths |
 
+## Editing the lists
+
+**Lists** opens the four files xlxd reads from `/xlxd`. Each one shows its entries,
+numbered (15 per page), with **Add**, **Edit**, **Remove** and **Undo last change**:
+
+- **Add** and **Edit** ask you to type the entry as a message, in the list's format;
+  **Edit** and **Remove** first show the entries as buttons to pick one;
+- the entry is checked against what xlxd accepts, and normalised (upper-case callsigns and
+  modules); an entry that already exists must be edited instead of added twice;
+- the confirmation shows the removed (`-`) and added (`+`) lines and what will happen,
+  for example *first whitelist entry: from now on only listed callsigns can connect*,
+  *`*` in the blacklist blocks everybody*, *XLX270 is disconnected*, or *the other
+  reflector must list this one too*;
+- comments and the other lines of the file are kept as they are; the file always ends
+  with a newline (xlxd ignores a last line without one);
+- xlxd re-reads the whitelist, blacklist and interlink within 30 s and the terminal options
+  within 10 s, without a restart. The bot watches the journal and tells you when it did,
+  with any interlink line xlxd skipped.
+
+| List | Format | Examples |
+| --- | --- | --- |
+| Whitelist | `CALLSIGN [MODULES]` | `PP5PK`, `PY5*`, `PP5PK BD`, `*` |
+| Blacklist | `CALLSIGN` (no modules: denied everywhere) | `N0CALL`, `LX*` |
+| Interlink | `XLXnnn host MODULES` (no port) | `XLX270 158.64.26.132 ACD` |
+| | `YSFnnnnn host[:port] M` (default port 42000) | `YSF12345 ysf.example.com:42000 B` |
+| | `NXnnnnn host:port M`, `P25nnnnn host:port M` | `NX10200 nxdn.example.com:41400 B` |
+| | `REFnnn` / `XRFnnn` / `DCSnnn host[:port] LR` (local + remote module) | `REF001 ref001.example.com EA` |
+| Terminal | `address IP`, `modules LETTERS` or `modules *` | `address 193.1.2.3`, `modules BCD` |
+
+Callsigns have 7 characters at most, with `*` only at the end (xlxd compares 7 characters
+and turns the 8th into a module). Every list can be made read-only with `xlx_admin_keys`.
+
 ## Choosing the editable keys
 
-Which keys can be changed from Telegram is kept in `/etc/xlx_admin_bot.keys`, outside the
-code, and edited on the server with `xlx_admin_keys` (as root):
+Which keys and lists can be changed from Telegram is kept in `/etc/xlx_admin_bot.keys`,
+outside the code, and edited on the server with `xlx_admin_keys` (as root):
 
 ```
 xlx_admin_keys
@@ -101,6 +136,9 @@ restart, and the value in use:
 Number to switch, Enter to quit:
 ```
 
+The four lists are at the end, in a `[Lists]` section (`LISTS.WHITELIST`,
+`LISTS.BLACKLIST`, `LISTS.INTERLINK`, `LISTS.TERMINAL`), editable by default.
+
 Type a number to switch that key between ✏️ editable and 🔒 locked (changes are marked
 `*`), `s` to review and save, Enter to quit. ⛔ keys (`JSON.APIKEY` and the `[Files]`
 paths) can never be made editable. The bot and the root helper read the file every time,
@@ -112,11 +150,13 @@ The same can be done without the menu:
 | --- | --- |
 | `xlx_admin_keys list` | Table of all keys |
 | `xlx_admin_keys allow DSCP_VALUE PORTS.YSF_PORT` | Make keys editable |
-| `xlx_admin_keys deny REFLECTOR.CALLSIGN` | Make keys read-only |
+| `xlx_admin_keys deny REFLECTOR.CALLSIGN INTERLINK` | Make keys or lists read-only |
 | `xlx_admin_keys reset` | Back to the built-in list |
 
 A key name alone works when it is unique; `AUTOLINK_MODULE` exists in `[YSF]` and
 `[IMRS]`, so it needs the section. Until the file exists the built-in list applies. The
+file lists every key, `KEY` for editable and `-KEY` for read-only; a key added by a later
+version of the bot gets its built-in default until you change it. The
 file must belong to root and be writable only by root: otherwise every key is read-only
 (the bot says so in the Configuration menu).
 
@@ -137,16 +177,19 @@ binary built with a changed `main.h` uses its own.
   `xlx_admin_restart.service`, which deletes it and runs
   `systemctl restart xlxd.service`. The command is fixed in the unit and the content of
   the file is never read, so the bot cannot ask root for anything else.
-- **xlxd.ini without root**: the bot only asks for an operation (`set`, `default`,
-  `undo`) in `/run/xlx_admin_bot/apply.request`. The root unit `xlx_admin_apply.path`
+- **xlxd.ini and lists without root**: the bot only asks for an operation (`set`,
+  `default`, `undo`, `list_add`, `list_edit`, `list_remove`, `list_undo`) in
+  `/run/xlx_admin_bot/apply.request`. The root unit `xlx_admin_apply.path`
   starts `xlx_admin_apply.service`, which runs `xlx_admin_apply.py`. The helper takes no
   file content from the bot: it recomputes the new file itself, enforces the list of
   editable keys and the validation, refuses the change if the file changed since the
   preview (sha256), makes a dated backup, writes a temporary file and renames it over
-  `xlxd.ini` (owner and mode kept), and makes sure the mtime changes so xlxd reloads it.
+  the file (owner and mode kept), and makes sure the mtime changes so xlxd reloads it. It
+  only writes `/xlxd/xlxd.ini` and the four fixed list paths in `/xlxd`.
   The result goes to `/run/xlx_admin_apply/result.json`, a folder only root can write.
-- **Backups**: `/var/backups/xlx_admin_bot/xlxd.ini.YYYYMMDD-HHMMSS`, mode 640,
-  root:xlxadmin (they contain the APIKEY). The newest 20 are kept.
+- **Backups**: `/var/backups/xlx_admin_bot/xlxd.ini.YYYYMMDD-HHMMSS` (and
+  `xlxd.whitelist.…`, `xlxd.interlink.…`…), mode 640, root:xlxadmin (the xlxd.ini ones
+  contain the APIKEY). The newest 20 of each file are kept.
 - **No surprise actions**: commands sent while the bot was stopped (older than 60 s at
   start-up) are dropped, and confirmation buttons stop working when the bot restarts.
 - **Audit**: every action (who, what, when, result) is appended to
@@ -285,6 +328,10 @@ systemctl restart xlx_admin_bot
 If a unit file changed in the update, copy it again and run `systemctl daemon-reload`
 before the restart. New settings are documented in `xlx_admin_bot.env.example`.
 
+**From 0.4 to 0.5 (lists)**: `git pull` and restart the bot; no new unit or command. The
+lists are editable by default, also with a policy file saved by 0.4; lock them with
+`xlx_admin_keys` if needed. The next save rewrites the file in the new format.
+
 **From 0.3 to 0.4 (xlx_admin_keys)**: after the pull, install the command with
 `ln -sf /opt/xlx_admin_bot/xlx_admin_keys.py /usr/local/sbin/xlx_admin_keys` and restart
 the bot. Nothing changes until you save a list with `xlx_admin_keys`.
@@ -325,6 +372,8 @@ All settings are environment variables in `/etc/xlx_admin_bot.env`.
 | `ADMIN_APPLY_WAIT_SECONDS` | `20` | How long to wait for the helper |
 | `ADMIN_RELOAD_WATCH_SECONDS` | `240` | How long to wait for xlxd to re-read the file |
 | `ADMIN_INPUT_SECONDS` | `120` | How long the bot waits for a typed value |
+| `XLX_LISTS_DIR` | `/xlxd` | Folder the bot reads the lists from (the helper always writes `/xlxd`) |
+| `XLX_POLICY_PATH` | `/etc/xlx_admin_bot.keys` | Policy file the bot reads (the helper always reads `/etc/xlx_admin_bot.keys`) |
 
 `XLX_SERVICE` only changes what the bot reads: the restart unit always restarts
 `xlxd.service`. Edit `systemd/xlx_admin_restart.service` if your unit has another name.
@@ -340,8 +389,10 @@ All settings are environment variables in `/etc/xlx_admin_bot.env`.
 Actions: `status`, `logs`, `restart_requested`, `restart_confirmed`, `restart_cancelled`,
 `restart_expired`, `restart_result` (`ok`, `not_running`, `no_restart` or `failed`),
 `config_requested`, `config_confirmed`, `config_cancelled`, `config_expired`,
-`config_result` (`ok`, `refused`, `no_answer` or `failed`). A config line names the key,
-the old and new value and the backup file.
+`config_result` (`ok`, `refused`, `no_answer` or `failed`), and the same five
+`list_…` actions for the lists. A config line names the key, the old and new value and
+the backup file; a list line names the list and the removed (`-`) and added (`+`)
+entries.
 
 ## Troubleshooting
 
@@ -363,6 +414,8 @@ the old and new value and the backup file.
 - **"Everything is read-only"** in Configuration: `/etc/xlx_admin_bot.keys` must be
   `root:root`, mode 644.
 - **"No change made by the bot to undo"**: Undo only restores backups made by the bot.
+- **"… is already in the list; edit that one"**: each callsign, peer or terminal option
+  can appear once; use **Edit**.
 - **`URLError` warnings**: the server could not reach `api.telegram.org`; the bot keeps
   retrying. The error text is not logged on purpose, because the request URL contains
   the token.
@@ -374,12 +427,8 @@ Menus are declared in `MENUS` in `xlx_admin_bot.py`: each entry has a title, a p
 `a:<action>:<arg>:<menu to go back to>` runs an action, handled in
 `AdminBot.run_action()`. The Configuration screens are built from `xlx_ini.KEYS`
 (`c:` buttons, see the comment above `MENUS`); which keys are editable comes from
-`/etc/xlx_admin_bot.keys`. Button data is limited by Telegram to 64 bytes.
-
-## Roadmap
-
-- Phase 3: edit the whitelist, blacklist, interlink and terminal files in `/xlxd`, with
-  the same backup, validation, atomic write and undo.
+`/etc/xlx_admin_bot.keys`. The Lists screens use `l:` buttons and `xlx_lists.py`.
+Button data is limited by Telegram to 64 bytes.
 
 ## License
 
