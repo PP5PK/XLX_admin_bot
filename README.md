@@ -395,10 +395,11 @@ install -d -m 750 -o root -g xlxadmin /var/backups/xlx_admin_bot
 Keep `/opt/xlx_admin_bot` owned by root and not writable by `xlxadmin`: the root helper
 runs code from it.
 
-Install the `xlx_admin_keys` command:
+Install the `xlx_admin_keys` and `xlx_admin_check` commands:
 
 ```bash
 ln -sf /opt/xlx_admin_bot/xlx_admin_keys.py /usr/local/sbin/xlx_admin_keys
+ln -sf /opt/xlx_admin_bot/xlx_admin_check.py /usr/local/sbin/xlx_admin_check
 ```
 
 ### 5. Services
@@ -416,6 +417,24 @@ journalctl -u xlx_admin_bot -f
 
 The `.service` units next to the `.path` ones (`xlx_admin_restart`, `xlx_admin_apply`,
 `xlx_admin_reboot`, `xlx_admin_apt`) are not enabled: the path units start them.
+
+## Checking the installation
+
+`xlx_admin_check` (as root) checks everything this README installs and changes nothing:
+
+- the clone: version, commit, local changes, new commits on GitHub (`--no-fetch` skips
+  this), owned by root and not writable by others;
+- every unit file: installed, identical to the clone, `daemon-reload` done, the `.path`
+  units and the bot enabled and active, the last run of the root units;
+- the running bot: same version as the clone (else it needs a restart), runs as
+  `xlxadmin`;
+- `/etc/xlx_admin_bot.env` (600, token and admin ids set, unknown setting names), the
+  audit log, the logrotate rule, the two command links, `/etc/xlx_admin_bot.keys`;
+- `/xlxd/xlxd.ini` (root:xlxadmin 640), the four lists (readable, ending with a newline)
+  and the backup folder.
+
+Each problem comes with the command that fixes it (it works in fish and bash). Exit code:
+0 all OK, 1 warnings, 2 problems.
 
 ## Updating
 
@@ -436,6 +455,13 @@ cp /opt/xlx_admin_bot/systemd/xlx_admin_reboot.path /opt/xlx_admin_bot/systemd/x
 systemctl daemon-reload
 systemctl enable --now xlx_admin_reboot.path
 systemctl restart xlx_admin_bot
+```
+
+**From 0.7.0 to 0.7.1 (xlx_admin_check)**: after the pull, install the command and run it:
+
+```bash
+ln -sf /opt/xlx_admin_bot/xlx_admin_check.py /usr/local/sbin/xlx_admin_check
+xlx_admin_check
 ```
 
 **From 0.6 to 0.7 (apt update / full-upgrade)**: after the pull, install the apt units
