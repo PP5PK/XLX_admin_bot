@@ -48,9 +48,12 @@ from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import xlx_ini  # noqa: E402
 import xlx_lists  # noqa: E402
+import xlx_apt  # noqa: E402
 
 REQUEST_FILE = "/run/xlx_admin_bot/apply.request"
 REBOOT_REQUEST = "/run/xlx_admin_bot/reboot.request"
+APT_REQUEST = "/run/xlx_admin_bot/apt.request"
+APT_RESULT = "/run/xlx_admin_apt/result.json"
 RESULT_FILE = "/run/xlx_admin_apply/result.json"
 BACKUP_DIR = "/var/backups/xlx_admin_bot"
 KEEP = 20
@@ -382,6 +385,90 @@ def reboot_check(request: str, policy_path: str) -> int:
     return 0
 
 
+def apt_run(cmd) -> tuple:
+    """Runs apt, copying its output to the journal; (exit code, last lines,
+    whole output)."""
+    import collections
+    import subprocess
+    env = dict(xlx_apt.APT_ENV)
+    tail = collections.deque(maxlen=40)
+    out = []
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, env=env)
+    except OSError as exc:
+        return 127, [str(exc)], str(exc)
+    for line in proc.stdout:
+        line = line.rstrip("\n")
+        print(line, flush=True)
+        tail.append(line)
+        out.append(line)
+    return proc.wait(), list(tail), "\n".join(out)
+
+
+def apt_main(request: str, result_path: str, policy_path: str) -> int:
+    """apt-get update / full-upgrade asked by the bot. The plan of the
+    upgrade must be the one the admin confirmed (sha256 of the simulation)."""
+    req = {}
+    try:
+        req = read_request(request)
+        op = str(req.get("op", ""))
+        key = {"update": "SYSTEM.APT_UPDATE",
+               "upgrade": "SYSTEM.APT_UPGRADE"}.get(op)
+        if key is None:
+            raise ApplyError("unknown apt operation {!r}".format(op))
+        try:
+            policy = xlx_ini.read_policy(policy_path)
+        except xlx_ini.PolicyError as exc:
+            raise ApplyError(str(exc))
+        editable = (xlx_ini.default_editable() if policy is None
+                    else policy - xlx_ini.HARD_LOCKED)
+        if key not in editable:
+            raise ApplyError("{} is locked in {}".format(key, policy_path))
+        lock = ["-o", "DPkg::Lock::Timeout=120"]
+        if op == "update":
+            log("apt-get update requested by user {}".format(req.get("user")))
+            code, tail, out = apt_run(["apt-get"] + lock + ["update"])
+            result = {"ok": code == 0, "op": op, "code": code, "tail": tail}
+        else:
+            ok, plan, out = xlx_apt.simulate()
+            if not ok:
+                raise ApplyError("the simulation failed: " +
+                                 " ".join(out.splitlines()[-2:]))
+            if xlx_apt.plan_hash(plan) != str(req.get("plan", "")):
+                raise ApplyError("the list of packages changed after the "
+                                 "preview; nothing was installed, review "
+                                 "it again")
+            log("apt-get full-upgrade requested by user {}: {}".format(
+                req.get("user"), xlx_apt.summary(plan)))
+            code, tail, out = apt_run(
+                ["apt-get"] + lock + [
+                    "-y", "-o", "Dpkg::Options::=--force-confdef",
+                    "-o", "Dpkg::Options::=--force-confold",
+                    "full-upgrade"])
+            reboot, pkgs = xlx_apt.reboot_required()
+            result = {"ok": code == 0, "op": op, "code": code, "tail": tail,
+                      "summary": xlx_apt.summary(plan),
+                      "reboot": reboot, "reboot_pkgs": pkgs}
+        if code != 0 and "Could not get lock" in out:
+            result["error"] = ("apt is busy (another apt or "
+                               "unattended-upgrades is running); try later")
+        elif code != 0:
+            result["error"] = "apt-get exited with code {}".format(code)
+    except ApplyError as exc:
+        if str(exc) == "no request":
+            return 0
+        result = {"ok": False, "error": str(exc)}
+        log("refused: {}".format(exc))
+    except Exception as exc:  # noqa: BLE001
+        result = {"ok": False, "error": "helper error: {}".format(
+            type(exc).__name__)}
+        log("error: {!r}".format(exc))
+    result["id"] = str(req.get("id", ""))[:64]
+    write_result(result_path, result)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     # The defaults are the production paths; the options exist for tests.
@@ -394,9 +481,15 @@ def main() -> int:
     ap.add_argument("--reboot-check", action="store_true",
                     help="ExecCondition of xlx_admin_reboot.service")
     ap.add_argument("--reboot-request", default=REBOOT_REQUEST)
+    ap.add_argument("--apt", action="store_true",
+                    help="run by xlx_admin_apt.service")
+    ap.add_argument("--apt-request", default=APT_REQUEST)
+    ap.add_argument("--apt-result", default=APT_RESULT)
     args = ap.parse_args()
     if args.reboot_check:
         return reboot_check(args.reboot_request, args.policy)
+    if args.apt:
+        return apt_main(args.apt_request, args.apt_result, args.policy)
 
     req = {}
     try:

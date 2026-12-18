@@ -163,6 +163,10 @@ LIST_KEYS: List[Key] = [
 SYSTEM_KEYS: List[Key] = [
     Key("System", "REBOOT", "action", False, "", editable=True,
         help="Reboot the server from the Server menu"),
+    Key("System", "APT_UPDATE", "action", False, "", editable=True,
+        help="Run apt-get update from the Server menu"),
+    Key("System", "APT_UPGRADE", "action", False, "", editable=True,
+        help="Run apt-get full-upgrade from the Server menu"),
 ]
 POLICY_KEYS: List[Key] = KEYS + LIST_KEYS + SYSTEM_KEYS
 POLICY_BY_ID: Dict[str, Key] = {k.id: k for k in POLICY_KEYS}

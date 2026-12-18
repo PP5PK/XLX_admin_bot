@@ -10,7 +10,7 @@ Commands (private chat only, authorised Telegram ids only):
   /config        xlxd.ini by section; editable keys can be changed
   /lists         whitelist, blacklist, interlink, terminal: add, edit,
                  remove, undo
-  /server        server status and reboot (two confirmations)
+  /server        server status, apt update / full-upgrade, reboot
   /activity      last changes made with the bot (audit log)
   /cancel        stop typing a value
 
@@ -61,8 +61,9 @@ from typing import Dict, List, Optional
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import xlx_ini  # noqa: E402
 import xlx_lists  # noqa: E402
+import xlx_apt  # noqa: E402
 
-VERSION = "0.6.2"
+VERSION = "0.7.0"
 
 log = logging.getLogger("xlx_admin_bot")
 
@@ -141,6 +142,9 @@ class Config:
     reboot_state: str
     menu_idle: float
     read_idle: float
+    apt_request: str
+    apt_result: str
+    apt_state: str
     apply_request: str
     apply_result: str
     backup_dir: str
@@ -198,6 +202,13 @@ class Config:
             reboot_state=get("ADMIN_REBOOT_STATE",
                              "/var/lib/xlx_admin_bot/reboot.json"),
             # Idle time before a screen goes back to the main menu (0 = off)
+            # Must match systemd/xlx_admin_apt.path and xlx_admin_apply.py
+            apt_request=get("ADMIN_APT_REQUEST",
+                            "/run/xlx_admin_bot/apt.request"),
+            apt_result=get("ADMIN_APT_RESULT",
+                           "/run/xlx_admin_apt/result.json"),
+            apt_state=get("ADMIN_APT_STATE",
+                          "/var/lib/xlx_admin_bot/apt.json"),
             menu_idle=float(get("ADMIN_MENU_IDLE_SECONDS", "60")),
             read_idle=float(get("ADMIN_READ_IDLE_SECONDS", "300")),
             apply_request=get("ADMIN_APPLY_REQUEST",
@@ -508,6 +519,8 @@ MENUS: Dict[str, dict] = {
         "parent": "main",
         "rows": [
             [("\U0001F4CA Server status", "a:server:-:server")],
+            [("\U0001F504 apt update", "a:aptupdate:-:server"),
+             ("\u2B06\ufe0f apt full-upgrade", "a:aptupgrade:-:server")],
             [("\U0001F501 Reboot server", "a:reboot:-:server")],
         ],
     },
@@ -625,6 +638,7 @@ class AdminBot:
         self.watches: List[ReloadWatch] = []
         self.reboot_wait: Optional[dict] = None   # reboot asked, not seen yet
         self.screens: Dict[int, dict] = {}        # newest menu per chat
+        self.apt_job: Optional[dict] = None       # apt update / upgrade
         self.stop = False
         self.started_wall = time.time()
         self.offset = self._load_offset()
@@ -665,10 +679,11 @@ class AdminBot:
     def run_telegram(self) -> None:
         self._set_commands()
         self.check_reboot_state()
+        self.check_apt_state()
         while not self.stop:
             # Poll in short steps while something has to be checked
             busy = (self.watches or self.pending or self.awaiting or
-                    self.reboot_wait or
+                    self.reboot_wait or self.apt_job or
                     any(sc["kind"] != "main" and sc["buttons"]
                         for sc in self.screens.values()))
             payload = {"timeout": 10 if busy else 50,
@@ -698,6 +713,7 @@ class AdminBot:
             self.check_watches()
             self.check_reboot_wait()
             self.check_idle()
+            self.check_apt_job()
         except Exception:  # noqa: BLE001
             log.exception("Error in housekeeping")
 
@@ -990,6 +1006,10 @@ class AdminBot:
         elif action == "reboot":
             self.start_reboot(user, chat_id, message_id,
                               "m:" + (back or "main"))
+        elif action == "aptupdate":
+            self.start_apt_update(user, chat_id, message_id)
+        elif action == "aptupgrade":
+            self.preview_apt_upgrade(user, chat_id, message_id)
         elif action == "activity":
             self.show(chat_id, message_id, self.render_activity(back),
                       self.back_row(back or "main",
@@ -2287,6 +2307,278 @@ class AdminBot:
         self.audit.write(user, "reboot_result", "ok" if ok else "xlxd_down",
                          "back after {}".format(human_duration(took)))
 
+    # ---- apt ------------------------------------------------------------
+
+    APT_LIST_CHARS = 2600
+
+    def apt_allowed(self, op: str) -> bool:
+        return ("SYSTEM.APT_" + op.upper()) in self.editable()
+
+    def apt_blocked(self, chat_id: int, message_id: Optional[int],
+                    op: str, crumbs: List[str]) -> bool:
+        """Shows why apt cannot run now; True = stop."""
+        why = ""
+        if not self.apt_allowed(op):
+            why = "{} apt {} is locked, see xlx_admin_keys on the server." \
+                .format(LOCK, "update" if op == "update" else "full-upgrade")
+        elif self.apt_job:
+            why = "\u23F3 An apt {} is already running.".format(
+                self.apt_job["op"])
+        if why:
+            self.show(chat_id, message_id, "{}\n{}".format(
+                self.header(crumbs), why), self.back_row("m:server"))
+            return True
+        return False
+
+    @staticmethod
+    def lists_age_text() -> str:
+        age = xlx_apt.lists_age()
+        return ("Package lists downloaded {} ago.".format(human_duration(age))
+                if age >= 0 else "")
+
+    def format_plan(self, plan) -> str:
+        """Removals first; cut to fit in one message."""
+        out = []
+        for action, title in (("remove", "\u26A0\ufe0f REMOVED"),
+                              ("upgrade", "Upgraded"),
+                              ("install", "New")):
+            items = [c for c in plan if c.action == action]
+            if not items:
+                continue
+            out.append("{} ({}):".format(title, len(items)))
+            out += ["  " + c.line() for c in items]
+        text = "\n".join(out)
+        if len(text) > self.APT_LIST_CHARS:
+            cut = text[:self.APT_LIST_CHARS].rsplit("\n", 1)[0]
+            more = text[len(cut):].count("\n")
+            text = cut + "\n  \u2026 +{} more lines".format(more)
+        return text
+
+    def start_apt_update(self, user: dict, chat_id: int,
+                         message_id: Optional[int]) -> None:
+        crumbs = menu_path("server") + ["apt update"]
+        if self.apt_blocked(chat_id, message_id, "update", crumbs):
+            return
+        lines = [self.header(crumbs),
+                 "\U0001F504 <b>Run apt-get update?</b>",
+                 "Downloads the package lists; nothing is installed. Then I "
+                 "show what can be upgraded.",
+                 esc(self.lists_age_text()),
+                 "This button expires in {:.0f} s.".format(
+                     self.cfg.confirm_timeout)]
+        nonce = secrets.token_hex(8)
+        mid = self.show(chat_id, message_id,
+                        "\n".join(line for line in lines if line),
+                        [[("\u2705 Confirm", "y:" + nonce),
+                          ("Cancel", "n:" + nonce)]])
+        if mid is None:
+            return
+        self.drop_pending_of(user)
+        self.pending[nonce] = Pending(nonce, "apt", user, chat_id, mid,
+                                      "m:server", {"op": "update",
+                                                   "summary": "apt update"})
+        self.audit.write(user, "apt_requested", detail="update")
+
+    def preview_apt_upgrade(self, user: dict, chat_id: int,
+                            message_id: Optional[int]) -> None:
+        crumbs = menu_path("server") + ["apt full-upgrade"]
+        if self.apt_blocked(chat_id, message_id, "upgrade", crumbs):
+            return
+        ok, plan, out = xlx_apt.simulate()
+        head = [self.header(crumbs), esc(self.lists_age_text())]
+        if not ok:
+            self.show(chat_id, message_id, "\n".join(head + [
+                "\u274C The simulation failed:",
+                "<pre>{}</pre>".format(esc("\n".join(
+                    out.splitlines()[-8:])))]), self.back_row("m:server"))
+            return
+        if not plan:
+            self.show(chat_id, message_id, "\n".join(head + [
+                "\u2705 Nothing to upgrade.",
+                "Run apt update first to check for new versions."]),
+                [[("\U0001F504 apt update", "a:aptupdate:-:server")]] +
+                self.back_row("m:server"))
+            return
+        lines = head + [
+            "\u2B06\ufe0f <b>Run apt-get full-upgrade?</b>",
+            esc(xlx_apt.summary(plan)),
+            "<pre>{}</pre>".format(esc(self.format_plan(plan)))]
+        if any(c.action == "remove" for c in plan):
+            lines.append("\u2757 Packages will be REMOVED, check the list.")
+        lines.append("Services may be restarted by the upgrade (xlxd too: "
+                     "stations drop for a moment). Your config files are "
+                     "kept. Before installing, the list is checked again "
+                     "and the upgrade stops if it changed.")
+        lines.append("This button expires in {:.0f} s.".format(
+            self.cfg.confirm_timeout))
+        nonce = secrets.token_hex(8)
+        mid = self.show(chat_id, message_id,
+                        "\n".join(line for line in lines if line),
+                        [[("\u2705 Confirm upgrade", "y:" + nonce),
+                          ("Cancel", "n:" + nonce)]])
+        if mid is None:
+            return
+        self.drop_pending_of(user)
+        self.pending[nonce] = Pending(
+            nonce, "apt", user, chat_id, mid, "m:server",
+            {"op": "upgrade", "plan": xlx_apt.plan_hash(plan),
+             "summary": "apt full-upgrade: " + xlx_apt.summary(plan)})
+        self.audit.write(user, "apt_requested",
+                         detail="full-upgrade: " + xlx_apt.summary(plan))
+
+    def start_apt_job(self, user: dict, p: Pending) -> None:
+        op = p.data["op"]
+        name = "apt-get update" if op == "update" else "apt-get full-upgrade"
+        job = {"id": secrets.token_hex(8), "op": op, "chat": p.chat_id,
+               "message_id": p.message_id, "user": user,
+               "started": time.time()}
+        if self.cfg.dry_run:
+            self.edit(p.chat_id, p.message_id, "[dry-run] Would ask the root "
+                      "unit for {}.".format(name), self.back_row("m:server"))
+            self.audit.write(user, "apt_result", "dry-run", op)
+            return
+        request = {"id": job["id"], "op": op, "user": user.get("id")}
+        if op == "upgrade":
+            request["plan"] = p.data["plan"]
+        try:
+            for path, payload in ((self.cfg.apt_state, job),
+                                  (self.cfg.apt_request, request)):
+                tmp = "{}.{}.tmp".format(path, os.getpid())
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh)
+                os.replace(tmp, path)
+        except OSError as exc:
+            self.edit(p.chat_id, p.message_id, "\u274C Cannot write the "
+                      "request: {}".format(esc(exc)),
+                      self.back_row("m:server"))
+            self.audit.write(user, "apt_result", "failed", str(exc))
+            return
+        job["deadline"] = time.monotonic() + (900 if op == "update"
+                                              else 4200)
+        job["last_edit"] = 0.0
+        self.apt_job = job
+        self.edit(p.chat_id, p.message_id, "\u23F3 <b>{}</b> started\u2026"
+                  .format(name))
+
+    def check_apt_state(self) -> None:
+        """At start-up: carry on with an apt job asked before a restart."""
+        try:
+            with open(self.cfg.apt_state, encoding="utf-8") as fh:
+                job = json.load(fh)
+        except (OSError, ValueError):
+            return
+        if job.get("chat") not in self.cfg.admins:
+            self._drop_apt_state()
+            return
+        job["deadline"] = time.monotonic() + 4200
+        job["last_edit"] = 0.0
+        self.apt_job = job
+
+    def _drop_apt_state(self) -> None:
+        try:
+            os.unlink(self.cfg.apt_state)
+        except OSError:
+            pass
+
+    def check_apt_job(self) -> None:
+        job = self.apt_job
+        if not job:
+            return
+        name = "apt-get update" if job["op"] == "update" \
+            else "apt-get full-upgrade"
+        try:
+            with open(self.cfg.apt_result, encoding="utf-8") as fh:
+                result = json.load(fh)
+        except (OSError, ValueError):
+            result = None
+        if isinstance(result, dict) and result.get("id") == job["id"]:
+            self.finish_apt_job(job, result)
+            return
+        elapsed = time.time() - job["started"]
+        if elapsed > 30 and os.path.exists(self.cfg.apt_request):
+            self.apt_job = None
+            self._drop_apt_state()
+            try:
+                os.unlink(self.cfg.apt_request)
+            except OSError:
+                pass
+            self.show(job["chat"], job["message_id"], "\u274C {} did not "
+                      "start. Is xlx_admin_apt.path enabled?".format(name),
+                      self.back_row("m:server"))
+            self.audit.write(job["user"], "apt_result", "no_start", job["op"])
+            return
+        if time.monotonic() > job["deadline"]:
+            self.apt_job = None
+            self._drop_apt_state()
+            self.show(job["chat"], job["message_id"], "\u26A0\ufe0f {} is "
+                      "taking too long; see journalctl -u "
+                      "xlx_admin_apt.service.".format(name),
+                      self.back_row("m:server"))
+            return
+        if time.monotonic() - job["last_edit"] >= 15:
+            job["last_edit"] = time.monotonic()
+            res = run(["journalctl", "-u", "xlx_admin_apt.service",
+                       "--since", "@{}".format(int(job["started"])),
+                       "-n", "1", "-o", "cat", "--no-pager", "-q"])
+            last = (res.stdout.strip().splitlines() or [""])[-1][:150]
+            self.edit(job["chat"], job["message_id"],
+                      "\u23F3 <b>{}</b> running, {}\u2026{}".format(
+                          name, human_duration(elapsed),
+                          "\n<code>{}</code>".format(esc(last))
+                          if last else ""))
+
+    def finish_apt_job(self, job: dict, result: dict) -> None:
+        self.apt_job = None
+        self._drop_apt_state()
+        op = job["op"]
+        took = human_duration(time.time() - job["started"])
+        tail = "\n".join(result.get("tail", [])[-10:])
+        rows = []
+        if not result.get("ok"):
+            lines = ["\u274C <b>apt-get {}</b> {}: {}".format(
+                "update" if op == "update" else "full-upgrade",
+                "failed after " + took if "code" in result else "not run",
+                esc(result.get("error", "?")))]
+            if tail:
+                lines.append("<pre>{}</pre>".format(esc(tail[-1500:])))
+            self.audit.write(job["user"], "apt_result", "failed",
+                             "{}: {}".format(op, result.get("error", "")))
+        elif op == "update":
+            ok, plan, _out = xlx_apt.upgradable()
+            lines = ["\u2705 <b>apt-get update</b> done in {}.".format(took)]
+            if plan:
+                lines.append("{} can be upgraded:".format(
+                    plural(len(plan), "package", "packages")))
+                lines.append("<pre>{}</pre>".format(esc(
+                    self.format_plan(plan))))
+                rows.append([("\u2B06\ufe0f Review full-upgrade",
+                              "a:aptupgrade:-:server")])
+            else:
+                lines.append("Everything is up to date.")
+            self.audit.write(job["user"], "apt_result", "ok",
+                             "update: {} upgradable".format(len(plan)))
+        else:
+            lines = ["\u2705 <b>apt-get full-upgrade</b> done in {}: {}."
+                     .format(took, esc(result.get("summary", "")))]
+            if tail:
+                lines.append("<pre>{}</pre>".format(esc(tail[-1200:])))
+            if result.get("reboot"):
+                pkgs = ", ".join(result.get("reboot_pkgs", [])[:8])
+                lines.append("\U0001F501 <b>A reboot is needed</b>{}.".format(
+                    " ({})".format(esc(pkgs)) if pkgs else ""))
+                rows.append([("\U0001F501 Reboot server",
+                              "a:reboot:-:server")])
+            else:
+                lines.append("No reboot needed.")
+            self.audit.write(job["user"], "apt_result", "ok",
+                             "full-upgrade: {}{}".format(
+                                 result.get("summary", ""),
+                                 ", reboot needed" if result.get("reboot")
+                                 else ""))
+        self.show(job["chat"], job["message_id"], "\n".join(lines),
+                  rows + self.back_row("m:server"))
+
+
     # ---- activity (audit log) -------------------------------------------
 
     AUDIT_RE = re.compile(r"^(\S+) user=(\S+)(?: \(@(\S+)\))? action=(\S+)"
@@ -2371,6 +2663,9 @@ class AdminBot:
                          "\U0001F504 Restarting {}\u2026".format(
                              esc(self.cfg.service)))
             self.do_restart(user, p.chat_id, p.message_id, p.back)
+        elif p.kind == "apt":
+            self.tg.answer_callback(cb_id, "Starting\u2026")
+            self.start_apt_job(user, p)
         elif p.kind == "reboot":
             self.tg.answer_callback(cb_id, "Second confirmation")
             self.ask_reboot_name(user, p)

@@ -1,0 +1,11 @@
+# Root-side half of apt update / full-upgrade: the admin bot (unprivileged)
+# creates the request file, this unit sees it and starts xlx_admin_apt.service.
+[Unit]
+Description=Watch for xlx_admin_bot apt requests
+
+[Path]
+PathExists=/run/xlx_admin_bot/apt.request
+Unit=xlx_admin_apt.service
+
+[Install]
+WantedBy=multi-user.target

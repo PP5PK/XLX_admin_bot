@@ -1,0 +1,19 @@
+# Runs as root. The request only names the operation (update or upgrade) and,
+# for an upgrade, the hash of the plan the admin confirmed: the helper
+# simulates again and refuses when it differs. Allowed operations are
+# SYSTEM.APT_UPDATE / SYSTEM.APT_UPGRADE in /etc/xlx_admin_bot.keys.
+# No sandboxing here: package scripts must be able to change the system.
+[Unit]
+Description=apt update / full-upgrade on request of xlx_admin_bot
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/xlx_admin_bot/xlx_admin_apply.py --apt
+# Safety net: never leave a request behind, the path unit would loop
+ExecStopPost=-/usr/bin/rm -f /run/xlx_admin_bot/apt.request
+# /run/xlx_admin_apt/result.json is read by the bot
+RuntimeDirectory=xlx_admin_apt
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=1h

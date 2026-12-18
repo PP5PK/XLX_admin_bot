@@ -22,7 +22,8 @@ button on every submenu:
 [ ⚙️ Service ] [ 📜 Logs ]
 [ 🛠 Configuration ] [ 📋 Lists ]
 
-Server        → [ 📊 Server status ] [ 🔁 Reboot server ]   [ ⬅️ Back ]
+Server        → [ 📊 Server status ] [ 🔄 apt update ] [ ⬆️ apt full-upgrade ]
+                [ 🔁 Reboot server ]   [ ⬅️ Back ]
 Service       → [ 📊 XLX Status ] [ 🔄 Restart ]   [ ⬅️ Back ]
 Logs          → [ 10 lines ] [ 20 lines ] [ 50 lines ] [ 🧾 Bot activity ]   [ ⬅️ Back ]
 Configuration → [Reflector] [Network] [DPlus] [Ports] [YSF] [IMRS] [JSON] [Gain] [Files]
@@ -49,7 +50,7 @@ The same actions can be typed as commands:
 | `/restart` | Restarts `xlxd.service` after a **Confirm restart** button |
 | `/config` | `xlxd.ini` settings, by section |
 | `/lists` | Whitelist, blacklist, interlink and terminal files |
-| `/server` | Server status and reboot |
+| `/server` | Server status, apt update / full-upgrade, reboot |
 | `/activity` | Last changes made with the bot |
 | `/cancel` | Stop typing a value |
 | `/help` | List of commands |
@@ -78,6 +79,31 @@ request and checks that `SYSTEM.REBOOT` is allowed in `/etc/xlx_admin_bot.keys`,
 bot starts after the boot, it tells that admin the server is back, after how long, and
 whether xlxd is running (it waits up to 90 s for it). If the server is still up 3 minutes
 after the request, the bot says the reboot did not happen.
+
+## apt update and full-upgrade
+
+- **apt update** asks for one confirmation, runs `apt-get update` and then lists the
+  packages that can be upgraded (current → new version), with a **Review full-upgrade**
+  button.
+- **apt full-upgrade** first simulates the upgrade (`apt-get -s full-upgrade`, no root,
+  nothing changes) and shows the plan: packages **removed** first and in bold, then the
+  upgraded ones and the new ones. Nothing to upgrade → it offers **apt update**.
+- One **Confirm upgrade** runs it. Right before installing, the root helper simulates
+  again and stops if the plan is not the one you confirmed (for example new versions
+  arrived in between): what is installed is what you saw.
+- It runs without questions and keeps your configuration files when a package brings a
+  new one (`--force-confdef --force-confold`); `needrestart`, if installed, only lists.
+  Packages may restart their services, xlxd included (stations drop for a moment).
+- The message shows the progress (last line of the output, every 15 s). At the end it
+  shows the result and the last lines; when Debian asks for a reboot
+  (`/run/reboot-required`, e.g. a new kernel) it says which packages and offers
+  **Reboot server**, which goes through the two confirmations.
+- If another apt is running (unattended-upgrades) it waits up to 2 minutes for the lock,
+  then says apt is busy. The job runs in `xlx_admin_apt.service`, apart from the bot: if
+  the bot restarts during the upgrade, it reports the result when it is back.
+
+Both can be locked with `xlx_admin_keys` (`SYSTEM.APT_UPDATE`, `SYSTEM.APT_UPGRADE`,
+allowed by default). The whole apt output is in `journalctl -u xlx_admin_apt.service`.
 
 ## Bot activity
 
@@ -207,7 +233,8 @@ Number to switch, Enter to quit:
 
 The four lists are at the end, in a `[Lists]` section (`LISTS.WHITELIST`,
 `LISTS.BLACKLIST`, `LISTS.INTERLINK`, `LISTS.TERMINAL`), and the reboot in a `[System]`
-section (`SYSTEM.REBOOT`), all allowed by default.
+section (`SYSTEM.REBOOT`, `SYSTEM.APT_UPDATE`, `SYSTEM.APT_UPGRADE`), all allowed by
+default.
 
 Type a number to switch that key between ✏️ editable and 🔒 locked (changes are marked
 `*`), `s` to review and save, Enter to quit. ⛔ keys (`JSON.APIKEY` and the `[Files]`
@@ -381,13 +408,14 @@ cp /opt/xlx_admin_bot/xlx_admin_bot.service /etc/systemd/system/
 cp /opt/xlx_admin_bot/systemd/xlx_admin_restart.path /opt/xlx_admin_bot/systemd/xlx_admin_restart.service /etc/systemd/system/
 cp /opt/xlx_admin_bot/systemd/xlx_admin_apply.path /opt/xlx_admin_bot/systemd/xlx_admin_apply.service /etc/systemd/system/
 cp /opt/xlx_admin_bot/systemd/xlx_admin_reboot.path /opt/xlx_admin_bot/systemd/xlx_admin_reboot.service /etc/systemd/system/
+cp /opt/xlx_admin_bot/systemd/xlx_admin_apt.path /opt/xlx_admin_bot/systemd/xlx_admin_apt.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now xlx_admin_restart.path xlx_admin_apply.path xlx_admin_reboot.path xlx_admin_bot
+systemctl enable --now xlx_admin_restart.path xlx_admin_apply.path xlx_admin_reboot.path xlx_admin_apt.path xlx_admin_bot
 journalctl -u xlx_admin_bot -f
 ```
 
-`xlx_admin_restart.service`, `xlx_admin_apply.service` and `xlx_admin_reboot.service` are
-not enabled: the path units start them.
+The `.service` units next to the `.path` ones (`xlx_admin_restart`, `xlx_admin_apply`,
+`xlx_admin_reboot`, `xlx_admin_apt`) are not enabled: the path units start them.
 
 ## Updating
 
@@ -407,6 +435,16 @@ reboot units and restart the bot:
 cp /opt/xlx_admin_bot/systemd/xlx_admin_reboot.path /opt/xlx_admin_bot/systemd/xlx_admin_reboot.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now xlx_admin_reboot.path
+systemctl restart xlx_admin_bot
+```
+
+**From 0.6 to 0.7 (apt update / full-upgrade)**: after the pull, install the apt units
+and restart the bot:
+
+```bash
+cp /opt/xlx_admin_bot/systemd/xlx_admin_apt.path /opt/xlx_admin_bot/systemd/xlx_admin_apt.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now xlx_admin_apt.path
 systemctl restart xlx_admin_bot
 ```
 
@@ -480,7 +518,8 @@ Actions: `status`, `logs`, `restart_requested`, `restart_confirmed`, `restart_ca
 `config_result` (`ok`, `refused`, `no_answer` or `failed`), the same five
 `list_…` actions for the lists, `server_status`, and `reboot_requested`,
 `reboot_confirmed`, `reboot_cancelled`, `reboot_expired`, `reboot_result` (`ok`,
-`xlxd_down`, `no_reboot`, `failed`). A config line names the key, the old and new value and
+`xlxd_down`, `no_reboot`, `failed`), and `apt_requested`, `apt_confirmed`,
+`apt_cancelled`, `apt_expired`, `apt_result` (`ok`, `failed`, `no_start`). A config line names the key, the old and new value and
 the backup file; a list line names the list and the removed (`-`) and added (`+`)
 entries.
 
@@ -501,6 +540,9 @@ entries.
   see `journalctl -u xlx_admin_apply.service`.
 - **"xlxd.ini changed on the server after the preview"**: someone edited the file between
   the preview and **Confirm**; open the key again.
+- **"apt-get … did not start"**: `systemctl status xlx_admin_apt.path` must be active.
+- **"apt is busy"**: another apt or unattended-upgrades held the lock for 2 minutes; try
+  later.
 - **"The server did not reboot within 3 min"**: `systemctl status xlx_admin_reboot.path`
   must be active; `journalctl -u xlx_admin_reboot.service` says if `SYSTEM.REBOOT` is
   locked.
