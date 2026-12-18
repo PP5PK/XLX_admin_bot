@@ -10,6 +10,21 @@ bot token, service and folders.
 
 Only the Python standard library is used.
 
+## Features
+
+- **Reflector service**: status (state, PID, uptime, version, nodes and links), last
+  journal lines, restart with confirmation.
+- **xlxd.ini**: every key by section, with value in use, default, valid range and
+  live/restart flag; change, back to default and undo, with backup.
+- **Lists**: whitelist, blacklist and interlink (add, edit, remove, undo) and the terminal
+  address/modules pair.
+- **Server**: status, apt update / full-upgrade with the plan shown first, reboot with two
+  confirmations and a "server is back" notice.
+- **Bot activity**: audit log of every action, viewable from Telegram.
+- **Safety**: private chat with listed admins only, the bot runs without root, every
+  privileged action goes through a fixed root unit, an allow-list of what can be changed
+  (`xlx_admin_keys`) and an installation check (`xlx_admin_check`).
+
 ## Menu and commands
 
 Send `/menu` (or `/start`) to get a button menu, like the menus of @BotFather. It is
@@ -86,8 +101,8 @@ after the request, the bot says the reboot did not happen.
   packages that can be upgraded (current → new version), with a **Review full-upgrade**
   button.
 - **apt full-upgrade** first simulates the upgrade (`apt-get -s full-upgrade`, no root,
-  nothing changes) and shows the plan: packages **removed** first and in bold, then the
-  upgraded ones and the new ones. Nothing to upgrade → it offers **apt update**.
+  nothing changes) and shows the plan: packages to be removed first, marked
+  `⚠️ REMOVED`, then the upgraded ones and the new ones. Nothing to upgrade → it offers **apt update**.
 - One **Confirm upgrade** runs it. Right before installing, the root helper simulates
   again and stops if the plan is not the one you confirmed (for example new versions
   arrived in between): what is installed is what you saw.
@@ -248,8 +263,8 @@ Type a number to switch that key between ✏️ editable and 🔒 locked (change
 `*`), `s` to review and save, Enter to quit. ⛔ `JSON.APIKEY` can never be made editable.
 The `[Files]` paths are 🔒 locked by default and can be allowed here; before a path is
 changed, the bot says what else depends on it (`PIDFile=` in `xlxd.service`, the XML file
-read by XLX Status, the monitor bot and dashboards). The bot and the root helper read the file every time,
-so no restart is needed.
+read by XLX Status, the monitor bot and dashboards). The bot and the root helper read the
+file every time, so no restart is needed.
 
 The same can be done without the menu:
 
@@ -293,8 +308,16 @@ binary built with a changed `main.h` uses its own.
   editable keys and the validation, refuses the change if the file changed since the
   preview (sha256), makes a dated backup, writes a temporary file and renames it over
   the file (owner and mode kept), and makes sure the mtime changes so xlxd reloads it. It
-  only writes `/xlxd/xlxd.ini` and the four fixed list paths in `/xlxd`.
+  only writes `/xlxd/xlxd.ini` and the four list files named in `xlxd.ini`, which must be
+  regular files directly in `/xlxd` (links and other places are refused).
   The result goes to `/run/xlx_admin_apply/result.json`, a folder only root can write.
+- **Reboot and apt without root**: the same pattern, with `xlx_admin_reboot.path` /
+  `.service` (fixed `systemctl reboot`) and `xlx_admin_apt.path` / `.service`
+  (`apt-get update` or `full-upgrade`, the upgrade only when its plan is the one the admin
+  confirmed). Both check `/etc/xlx_admin_bot.keys` as root before acting.
+- **Allow-list**: `/etc/xlx_admin_bot.keys` (root-owned, edited with `xlx_admin_keys`)
+  says which keys, lists and server actions can be changed from Telegram; the root side
+  enforces it, so even a compromised bot cannot give itself more.
 - **Backups**: `/var/backups/xlx_admin_bot/xlxd.ini.YYYYMMDD-HHMMSS` (and
   `xlxd.whitelist.…`, `xlxd.interlink.…`…), mode 640, root:xlxadmin (the xlxd.ini ones
   contain the APIKEY). The newest 20 of each file are kept.
@@ -371,9 +394,10 @@ cp /opt/xlx_admin_bot/systemd/xlx_admin_bot.logrotate /etc/logrotate.d/xlx_admin
 ### 3. Try it without Telegram
 
 `--dry-run` reads commands from the keyboard as the first admin id and prints the
-answers, with the buttons numbered: type a number to press a button. `/status`, `/logs` and the Configuration screens are real; the restart and the
-xlxd.ini changes are only simulated (the preview shows what would be written). This runs it as
-`xlxadmin` with the same groups as the service, so permission problems show up here:
+answers, with the buttons numbered: type a number to press a button. Status, logs,
+Configuration and Lists screens and the previews are real; restart, changes to xlxd.ini
+and the lists, apt and reboot are only simulated (nothing is written or run). This runs it
+as `xlxadmin` with the same groups as the service, so permission problems show up here:
 
 ```bash
 systemd-run --pty --quiet --uid=xlxadmin -p SupplementaryGroups=systemd-journal -p EnvironmentFile=/etc/xlx_admin_bot.env /usr/bin/python3 /opt/xlx_admin_bot/xlx_admin_bot.py --dry-run
@@ -440,8 +464,8 @@ The `.service` units next to the `.path` ones (`xlx_admin_restart`, `xlx_admin_a
   `xlxadmin`;
 - `/etc/xlx_admin_bot.env` (600, token and admin ids set, unknown setting names), the
   audit log, the logrotate rule, the two command links, `/etc/xlx_admin_bot.keys`;
-- `/xlxd/xlxd.ini` (root:xlxadmin 640), the four lists (readable, ending with a newline)
-  and the backup folder.
+- `/xlxd/xlxd.ini` (root:xlxadmin 640), the four lists at the paths named in `xlxd.ini`
+  (allowed place, readable, ending with a newline) and the backup folder.
 
 Each problem comes with the command that fixes it (it works in fish and bash). Exit code:
 0 all OK, 1 warnings, 2 problems.
@@ -452,61 +476,47 @@ Each problem comes with the command that fixes it (it works in fish and bash). E
 cd /opt/xlx_admin_bot
 git pull
 systemctl restart xlx_admin_bot
-```
-
-If a unit file changed in the update, copy it again and run `systemctl daemon-reload`
-before the restart. New settings are documented in `xlx_admin_bot.env.example`.
-
-**From 0.5 to 0.6 (server status, reboot, bot activity)**: after the pull, install the
-reboot units and restart the bot:
-
-```bash
-cp /opt/xlx_admin_bot/systemd/xlx_admin_reboot.path /opt/xlx_admin_bot/systemd/xlx_admin_reboot.service /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable --now xlx_admin_reboot.path
-systemctl restart xlx_admin_bot
-```
-
-**To 0.7.4 ([Files] paths can be allowed, lists follow xlxd.ini)**: `git pull` and
-restart the bot; the paths stay locked until you allow them with `xlx_admin_keys`.
-
-**From 0.7.0 to 0.7.1 (xlx_admin_check)**: after the pull, install the command and run it:
-
-```bash
-ln -sf /opt/xlx_admin_bot/xlx_admin_check.py /usr/local/sbin/xlx_admin_check
 xlx_admin_check
 ```
 
-**From 0.6 to 0.7 (apt update / full-upgrade)**: after the pull, install the apt units
-and restart the bot:
+`xlx_admin_check` then says what else the new version needs (a new or changed unit file,
+a link, a permission), with the command for each. New settings are documented in
+`xlx_admin_bot.env.example`. Version notes, newest first:
 
-```bash
-cp /opt/xlx_admin_bot/systemd/xlx_admin_apt.path /opt/xlx_admin_bot/systemd/xlx_admin_apt.service /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable --now xlx_admin_apt.path
-systemctl restart xlx_admin_bot
-```
+- **0.7.5** – README reviewed; env example completed. Nothing to install.
+- **0.7.4** – `[Files]` paths can be allowed with `xlx_admin_keys` (locked by default);
+  the lists follow the paths in `xlxd.ini`. Nothing to install.
+- **0.7.2** – the "server is back" notice comes with the main menu. Nothing to install.
+- **0.7.1** – `xlx_admin_check`:
+  `ln -sf /opt/xlx_admin_bot/xlx_admin_check.py /usr/local/sbin/xlx_admin_check`
+- **0.7.0** – apt update / full-upgrade: install the apt units.
 
-**From 0.6.x to 0.6.2**: `git pull` and restart the bot.
+  ```bash
+  cp /opt/xlx_admin_bot/systemd/xlx_admin_apt.path /opt/xlx_admin_bot/systemd/xlx_admin_apt.service /etc/systemd/system/
+  systemctl daemon-reload
+  systemctl enable --now xlx_admin_apt.path
+  ```
 
-**From 0.5.x to 0.5.3**: `git pull` and restart the bot.
+- **0.6.2** – idle screens go back to the main menu. Nothing to install.
+- **0.6.0** – server status, reboot, bot activity: install the reboot units.
 
-**From 0.4 to 0.5 (lists)**: `git pull` and restart the bot; no new unit or command. The
-lists are editable by default, also with a policy file saved by 0.4; lock them with
-`xlx_admin_keys` if needed. The next save rewrites the file in the new format.
+  ```bash
+  cp /opt/xlx_admin_bot/systemd/xlx_admin_reboot.path /opt/xlx_admin_bot/systemd/xlx_admin_reboot.service /etc/systemd/system/
+  systemctl daemon-reload
+  systemctl enable --now xlx_admin_reboot.path
+  ```
 
-**From 0.3 to 0.4 (xlx_admin_keys)**: after the pull, install the command with
-`ln -sf /opt/xlx_admin_bot/xlx_admin_keys.py /usr/local/sbin/xlx_admin_keys` and restart
-the bot. Nothing changes until you save a list with `xlx_admin_keys`.
+- **0.5.x** – lists editor, terminal pair, 9-digit YSF frequencies. Nothing to install.
+  The lists are editable by default, also with a policy file saved by 0.4.
+- **0.4.0** – `xlx_admin_keys`:
+  `ln -sf /opt/xlx_admin_bot/xlx_admin_keys.py /usr/local/sbin/xlx_admin_keys`
+- **0.3.0** – xlxd.ini editor: run installation step 4, then install the apply units.
 
-**From 0.2 to 0.3 (xlxd.ini editor)**: run step 4, then copy and enable the new path unit:
-
-```bash
-cp /opt/xlx_admin_bot/systemd/xlx_admin_apply.path /opt/xlx_admin_bot/systemd/xlx_admin_apply.service /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable --now xlx_admin_apply.path
-systemctl restart xlx_admin_bot
-```
+  ```bash
+  cp /opt/xlx_admin_bot/systemd/xlx_admin_apply.path /opt/xlx_admin_bot/systemd/xlx_admin_apply.service /etc/systemd/system/
+  systemctl daemon-reload
+  systemctl enable --now xlx_admin_apply.path
+  ```
 
 ## Configuration
 
@@ -539,6 +549,11 @@ All settings are environment variables in `/etc/xlx_admin_bot.env`.
 | `ADMIN_READ_IDLE_SECONDS` | `300` | Same for status, logs and activity screens (`0` = off) |
 | `XLX_LISTS_DIR` | `/xlxd` | Folder the bot reads the lists from (the helper always writes `/xlxd`) |
 | `XLX_POLICY_PATH` | `/etc/xlx_admin_bot.keys` | Policy file the bot reads (the helper always reads `/etc/xlx_admin_bot.keys`) |
+| `ADMIN_REBOOT_REQUEST` | `/run/xlx_admin_bot/reboot.request` | Must match `xlx_admin_reboot.path` |
+| `ADMIN_REBOOT_STATE` | `/var/lib/xlx_admin_bot/reboot.json` | Who asked for a reboot, read at the next start |
+| `ADMIN_APT_REQUEST` | `/run/xlx_admin_bot/apt.request` | Must match `xlx_admin_apt.path` |
+| `ADMIN_APT_RESULT` | `/run/xlx_admin_apt/result.json` | Written by the apt helper |
+| `ADMIN_APT_STATE` | `/var/lib/xlx_admin_bot/apt.json` | Running apt job, read at the next start |
 
 `XLX_SERVICE` only changes what the bot reads: the restart unit always restarts
 `xlxd.service`. Edit `systemd/xlx_admin_restart.service` if your unit has another name.
@@ -558,8 +573,8 @@ Actions: `status`, `logs`, `restart_requested`, `restart_confirmed`, `restart_ca
 `list_…` actions for the lists, `server_status`, and `reboot_requested`,
 `reboot_confirmed`, `reboot_cancelled`, `reboot_expired`, `reboot_result` (`ok`,
 `xlxd_down`, `no_reboot`, `failed`), and `apt_requested`, `apt_confirmed`,
-`apt_cancelled`, `apt_expired`, `apt_result` (`ok`, `failed`, `no_start`). A config line names the key, the old and new value and
-the backup file; a list line names the list and the removed (`-`) and added (`+`)
+`apt_cancelled`, `apt_expired`, `apt_result` (`ok`, `failed`, `no_start`). A config
+line names the key, the old and new value and the backup file; a list line names the list and the removed (`-`) and added (`+`)
 entries.
 
 ## Troubleshooting
@@ -593,6 +608,39 @@ entries.
 - **`URLError` warnings**: the server could not reach `api.telegram.org`; the bot keeps
   retrying. The error text is not logged on purpose, because the request URL contains
   the token.
+
+## Files
+
+| In the repository | Installed as / used at | Runs as |
+| --- | --- | --- |
+| `xlx_admin_bot.py` | `/opt/xlx_admin_bot/` (clone), `xlx_admin_bot.service` | xlxadmin |
+| `xlx_ini.py`, `xlx_lists.py`, `xlx_apt.py` | modules shared by the bot and the helper | — |
+| `xlx_admin_apply.py` | run by the `xlx_admin_apply`, `xlx_admin_reboot`, `xlx_admin_apt` units | root |
+| `xlx_admin_keys.py` | `/usr/local/sbin/xlx_admin_keys` (link) | root |
+| `xlx_admin_check.py` | `/usr/local/sbin/xlx_admin_check` (link) | root |
+| `xlx_admin_bot.service` | `/etc/systemd/system/` | |
+| `systemd/xlx_admin_{restart,apply,reboot,apt}.{path,service}` | `/etc/systemd/system/` | root |
+| `systemd/xlx_admin_bot.logrotate` | `/etc/logrotate.d/xlx_admin_bot` | |
+| `xlx_admin_bot.env.example` | template of `/etc/xlx_admin_bot.env` (600) | |
+
+Data: `/var/lib/xlx_admin_bot/` (Telegram offset, reboot and apt state),
+`/run/xlx_admin_bot/` (requests to the root units), `/run/xlx_admin_apply/` and
+`/run/xlx_admin_apt/` (results), `/var/backups/xlx_admin_bot/` (backups),
+`/var/log/xlx_admin_bot.log` (audit), `/etc/xlx_admin_bot.keys` (allow-list).
+
+## Development notes
+
+- Code, comments, bot texts and documentation are in English; Python standard library
+  only; the bot never runs as root.
+- **Anything that adds, moves or renames a file, unit, link or folder of the installation
+  must also update `xlx_admin_check.py`** (so it checks the new item and prints the fix),
+  this README (installation, Files table, version note) and the version number, and the
+  release note must say to run `xlx_admin_check` on the server after `git pull`.
+- A new privileged action goes through a fixed root unit and `xlx_admin_apply.py`, which
+  re-checks it and `/etc/xlx_admin_bot.keys`; the request file never carries a command or
+  file content.
+- New settings go into `xlx_admin_bot.env.example` (the check flags unknown names).
+- Test with `--dry-run` before releasing.
 
 ## Adding menus
 
