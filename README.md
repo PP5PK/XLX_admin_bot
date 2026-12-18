@@ -62,7 +62,10 @@ restart**:
 - **Back to default** comments the line out, so xlxd uses its built-in default
   (not offered for `CALLSIGN`, which xlxd needs to start);
 - every change shows the old and new value and the changed lines, and waits for
-  **Confirm**;
+  **Confirm**; once saved, the result is shown on top of the section screen with the
+  new values, ready for the next change;
+- the YSF frequencies (`DEFAULT_NODE_TX_FREQ`, `DEFAULT_NODE_RX_FREQ`) must be typed in Hz
+  with exactly 9 digits (`438500000`) and are also shown in MHz;
 - after a live change the bot watches the journal and tells you when xlxd re-read the
   file (it checks every 3 minutes), including any line xlxd ignored; after a change that
   needs a restart it offers **Restart now**;
@@ -93,6 +96,7 @@ and **Undo last change**:
   **Edit** and **Remove** first show the entries as buttons to pick one;
 - the entry is checked against what xlxd accepts, and normalised (upper-case callsigns and
   modules); an entry that already exists must be edited instead of added twice;
+- once saved, the result is shown on top of the list with its new entries;
 - the confirmation shows the removed (`-`) and added (`+`) lines and what will happen,
   for example *first whitelist entry: from now on only listed callsigns can connect*,
   *`*` in the blacklist blocks everybody*, *XLX270 is disconnected*, or *the other
@@ -350,7 +354,7 @@ systemctl restart xlx_admin_bot
 If a unit file changed in the update, copy it again and run `systemctl daemon-reload`
 before the restart. New settings are documented in `xlx_admin_bot.env.example`.
 
-**From 0.5.0 or 0.5.1 to 0.5.2 (terminal options as a pair)**: `git pull` and restart the bot.
+**From 0.5.x to 0.5.3**: `git pull` and restart the bot.
 
 **From 0.4 to 0.5 (lists)**: `git pull` and restart the bot; no new unit or command. The
 lists are editable by default, also with a policy file saved by 0.4; lock them with

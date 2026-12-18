@@ -41,6 +41,9 @@ RELOAD_SECONDS = 180
 INT, FLOAT, MODULE, IP, HOST, CALLSIGN, DSTAR_CALLSIGN, PATH, APIKEY = (
     "int", "float", "module", "ip", "host", "callsign", "dstar_callsign",
     "path", "apikey")
+# A frequency in Hz. xlxd reads it as an int from 0 to 4e9; a value typed in
+# the bot must have exactly 9 digits (100 to 999.999999 MHz).
+HZ = "hz"
 
 NB_OF_MODULES = 26
 MASK = "\u2022" * 8
@@ -108,10 +111,10 @@ KEYS: List[Key] = [
     Key("YSF", "AUTOLINK_MODULE", MODULE, True, "B", editable=True,
         help="Module YSF stations link to on connect. Applies to stations "
              "that connect after the reload."),
-    Key("YSF", "DEFAULT_NODE_TX_FREQ", INT, True, "437000000", 0, 4.0e9,
+    Key("YSF", "DEFAULT_NODE_TX_FREQ", HZ, True, "437000000", 0, 4.0e9,
         editable=True,
         help="TX frequency in Hz reported to Wires-X for unknown nodes."),
-    Key("YSF", "DEFAULT_NODE_RX_FREQ", INT, True, "437000000", 0, 4.0e9,
+    Key("YSF", "DEFAULT_NODE_RX_FREQ", HZ, True, "437000000", 0, 4.0e9,
         editable=True,
         help="RX frequency in Hz reported to Wires-X for unknown nodes."),
     Key("IMRS", "AUTOLINK_MODULE", MODULE, True, "B", editable=True,
@@ -297,9 +300,21 @@ def _is_ipv4(text: str) -> bool:
         return False
 
 
-def validate(key: Key, text: str) -> Tuple[bool, str]:
-    """Returns (True, normalised value) or (False, reason)."""
+def validate(key: Key, text: str, for_edit: bool = False) -> Tuple[bool, str]:
+    """Returns (True, normalised value) or (False, reason).
+    for_edit: a value typed in the bot, where some kinds are stricter than
+    what xlxd accepts when it reads the file."""
     text = text.strip()
+    if key.kind == HZ:
+        if for_edit:
+            if not re.fullmatch(r"[1-9]\d{8}", text):
+                return False, ("the frequency in Hz with exactly 9 digits, "
+                               "e.g. 438500000")
+            return True, text
+        if not re.fullmatch(r"\d+", text) or not \
+                key.vmin <= int(text) <= key.vmax:
+            return False, "a frequency in Hz"
+        return True, str(int(text))
     if key.kind in (INT, FLOAT):
         pattern = r"-?\d+" if key.kind == INT else r"-?\d+(?:\.\d+)?"
         if not re.fullmatch(pattern, text):
@@ -349,6 +364,8 @@ def describe_range(key: Key) -> str:
         return "1 = on, 0 = off"
     if key.kind in (INT, FLOAT):
         return "{:g} to {:g}".format(key.vmin, key.vmax)
+    if key.kind == HZ:
+        return "frequency in Hz, exactly 9 digits, e.g. 438500000"
     return {
         MODULE: "module letter A to Z",
         IP: "IPv4 address",
@@ -366,6 +383,8 @@ def shown(key: Key, value: Optional[str]) -> str:
         return "(set)" if value else "(not set)"
     if value is None:
         return "(default)"
+    if key.kind == HZ and value.isdigit():
+        return "{} ({:.4f} MHz)".format(value, int(value) / 1e6)
     return value if value != "" else "(empty)"
 
 
@@ -547,7 +566,7 @@ def plan_change(ini: IniFile, section: str, name: str, op: str,
         raise ChangeError("{} is read-only from Telegram".format(key.name))
     old = ini.value(key)
     if op == "set":
-        ok, norm = validate(key, value)
+        ok, norm = validate(key, value, for_edit=True)
         if not ok:
             raise ChangeError("{} must be {}".format(key.name, norm))
         if old == norm and not ini.bad_lines(key):

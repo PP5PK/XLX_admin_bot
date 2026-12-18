@@ -58,7 +58,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import xlx_ini  # noqa: E402
 import xlx_lists  # noqa: E402
 
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 
 log = logging.getLogger("xlx_admin_bot")
 
@@ -741,6 +741,27 @@ class AdminBot:
             row.append((BACK, back))
         return [row] if row else []
 
+    def show_after(self, chat_id: int, message_id: Optional[int],
+                   target: str, prefix: str, extra: Optional[list] = None):
+        """After a successful change: the result on top of the screen it
+        belongs to (section, list, menu), so no Back is needed."""
+        prefix += "\n\n"
+        kind, _, rest = target.partition(":")
+        parts = rest.split(":")
+        if kind == "c" and parts[0] == "s" and len(parts) > 1:
+            self.show_section(chat_id, message_id, parts[1], prefix, extra)
+        elif kind == "l" and len(parts) > 1 and parts[1] == "terminal":
+            self.show_terminal(chat_id, message_id, prefix, extra)
+        elif kind == "l" and len(parts) > 1 and parts[1] in xlx_lists.LISTS:
+            self.show_list(chat_id, message_id, parts[1], 0, prefix, extra)
+        elif kind == "m" and rest in MENUS:
+            text, rows = self.render_menu(rest)
+            self.show(chat_id, message_id, prefix + text,
+                      (extra or []) + rows)
+        else:
+            self.show(chat_id, message_id, prefix.rstrip(),
+                      (extra or []) + self.back_row(target))
+
     # ---- static menus ---------------------------------------------------
 
     def render_menu(self, menu_id: str):
@@ -964,7 +985,8 @@ class AdminBot:
             self.show_key(chat_id, message_id, key)
 
     def show_section(self, chat_id: int, message_id: Optional[int],
-                     section: str) -> None:
+                     section: str, prefix: str = "",
+                     extra: Optional[list] = None) -> None:
         ini, err = self.load_ini()
         lines = [self.header(section_crumbs(section))]
         if err:
@@ -996,7 +1018,8 @@ class AdminBot:
         if any(ini.bad_lines(k) for k in xlx_ini.keys_of(section)):
             lines.append("\u26A0\ufe0f = a line xlxd ignores (bad value)")
         rows += self.back_row("m:config")
-        self.show(chat_id, message_id, "\n".join(lines), rows)
+        self.show(chat_id, message_id, prefix + "\n".join(lines),
+                  (extra or []) + rows)
 
     def show_key(self, chat_id: int, message_id: Optional[int],
                  key: xlx_ini.Key) -> None:
@@ -1336,8 +1359,10 @@ class AdminBot:
             lines.append("\U0001F504 <b>Restart needed</b> for the change "
                          "to take effect.")
             rows.append([("\U0001F504 Restart now", "a:restart:-:config")])
-        self.tg.edit(p.chat_id, p.message_id, "\n".join(lines),
-                     rows + done)
+        target = ("c:s:" + data["section"] if data.get("section")
+                  else "m:config")
+        self.show_after(p.chat_id, p.message_id, target, "\n".join(lines),
+                        rows)
         self.audit.write(user, p.kind + "_result", "ok", "{} backup={}".format(
             "; ".join("{}: {} -> {}".format(*c) for c in changes) or
             data["summary"], result.get("backup", "")))
@@ -1480,7 +1505,8 @@ class AdminBot:
         return [row] if row else []
 
     def show_list(self, chat_id: int, message_id: Optional[int], name: str,
-                  page: int = 0) -> None:
+                  page: int = 0, prefix: str = "",
+                  extra: Optional[list] = None) -> None:
         ldef = xlx_lists.LISTS[name]
         lf, err = self.load_list(name)
         lines = [self.header(self.list_crumbs(name)), esc(ldef.help),
@@ -1521,10 +1547,11 @@ class AdminBot:
         rows += self.page_buttons(total, page, "l:v:" + name + ":{}")
         rows += self.back_row("m:lists",
                               refresh="l:v:{}:{}".format(name, page))
-        self.show(chat_id, message_id, "\n".join(lines), rows)
+        self.show(chat_id, message_id, prefix + "\n".join(lines),
+                  (extra or []) + rows)
 
-    def show_terminal(self, chat_id: int,
-                      message_id: Optional[int]) -> None:
+    def show_terminal(self, chat_id: int, message_id: Optional[int],
+                      prefix: str = "", extra: Optional[list] = None) -> None:
         """xlxd.terminal: address + modules, always as a pair."""
         name = "terminal"
         ldef = xlx_lists.LISTS[name]
@@ -1573,7 +1600,8 @@ class AdminBot:
             lines.append("{} Read-only from Telegram, see xlx_admin_keys on "
                          "the server.".format(LOCK))
         rows += self.back_row("m:lists", refresh="l:v:{}:0".format(name))
-        self.show(chat_id, message_id, "\n".join(lines), rows)
+        self.show(chat_id, message_id, prefix + "\n".join(lines),
+                  (extra or []) + rows)
 
     def reflector_ip(self) -> Optional[str]:
         """LISTEN_IP of xlxd.ini when it is a real address (not 0.0.0.0)."""
@@ -1897,8 +1925,7 @@ class AdminBot:
             r"Gatekeeper: .*(skipping|invalid)" if name == "interlink"
             else "", "new options in use" if name == "terminal"
             else "new list in use"))
-        self.tg.edit(p.chat_id, p.message_id, "\n".join(lines),
-                     self.back_row(p.back))
+        self.show_after(p.chat_id, p.message_id, p.back, "\n".join(lines))
         self.audit.write(p.user, "list_result", "ok", "{} backup={}".format(
             p.data["summary"], result.get("backup", "")))
 
