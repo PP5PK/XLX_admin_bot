@@ -17,7 +17,8 @@ Usage (as root):
   xlx_admin_keys reset            back to the built-in list
 
 KEY is SECTION.KEY (YSF.AUTOLINK_MODULE, LISTS.INTERLINK) or just KEY when
-it is unique (DSCP_VALUE, WHITELIST). JSON.APIKEY and the [Files] paths are always read-only.
+it is unique (DSCP_VALUE, WHITELIST). JSON.APIKEY is always read-only;
+the [Files] paths are read-only by default.
 The bot re-reads the file every time, no restart is needed.
 
 Only the Python standard library is used.

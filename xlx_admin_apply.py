@@ -132,7 +132,12 @@ def write_result(path: str, result: dict) -> None:
 # --------------------------------------------------------------------------
 
 def atomic_write(path: str, text: str, old_mtime: float) -> None:
-    st = os.stat(path)
+    """A file that does not exist yet is created root:root 644."""
+    try:
+        st = os.stat(path)
+        uid, gid, mode = st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)
+    except FileNotFoundError:
+        uid, gid, mode = 0, 0, 0o644
     folder = os.path.dirname(path)
     tmp = os.path.join(folder, ".{}.{}.tmp".format(os.path.basename(path),
                                                    os.getpid()))
@@ -142,8 +147,8 @@ def atomic_write(path: str, text: str, old_mtime: float) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
-            os.fchown(fh.fileno(), st.st_uid, st.st_gid)
-            os.fchmod(fh.fileno(), stat.S_IMODE(st.st_mode))
+            os.fchown(fh.fileno(), uid, gid)
+            os.fchmod(fh.fileno(), mode)
             os.fsync(fh.fileno())
         # xlxd compares mtimes in whole seconds
         new_mtime = max(time.time(), int(old_mtime) + 1)
@@ -216,7 +221,8 @@ def apply(req: dict, ini_path: str, backup_folder: str,
           lists_dir: str = xlx_lists.LISTS_DIR) -> dict:
     op = str(req.get("op", ""))
     if op.startswith("list_"):
-        return apply_list(req, lists_dir, backup_folder, policy_path)
+        return apply_list(req, lists_dir, backup_folder, policy_path,
+                          ini_path)
     base = str(req.get("base", ""))
     with open(ini_path, "rb") as fh:
         data = fh.read()
@@ -285,7 +291,7 @@ def apply(req: dict, ini_path: str, backup_folder: str,
 
 
 def apply_list(req: dict, lists_dir: str, backup_folder: str,
-               policy_path: str) -> dict:
+               policy_path: str, ini_path: str = xlx_ini.INI_PATH) -> dict:
     op = str(req.get("op", ""))[5:]
     name = str(req.get("list", ""))
     if name not in xlx_lists.LISTS:
@@ -300,12 +306,24 @@ def apply_list(req: dict, lists_dir: str, backup_folder: str,
     if ldef.policy_id not in editable:
         raise ApplyError("the {} is read-only from Telegram".format(
             ldef.title.lower()))
-    path = xlx_lists.path_of(name, lists_dir)
-    with open(path, "rb") as fh:
-        data = fh.read()
-    old_mtime = os.stat(path).st_mtime
+    # the path comes from xlxd.ini, limited to files directly in /xlxd
+    try:
+        path = xlx_lists.path_of(name, lists_dir, ini_path)
+    except xlx_lists.ListError as exc:
+        raise ApplyError(str(exc))
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise ApplyError("{} is not a regular file (link?); edit it by "
+                             "hand".format(path))
+        with open(path, "rb") as fh:
+            data = fh.read()
+        old_mtime = st.st_mtime
+    except FileNotFoundError:
+        data, old_mtime = b"", 0.0     # created by this change
     if xlx_ini.sha256(data) != str(req.get("base", "")):
-        raise ApplyError("{} changed on the server after the preview; "
+        raise ApplyError("{} changed on the server after the preview "
+                         "(or xlxd.ini now names another file); "
                          "nothing was written, open the list again".format(
                              ldef.filename))
     before = xlx_lists.ListFile(name, data.decode("utf-8", errors="replace"))

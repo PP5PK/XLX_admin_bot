@@ -154,7 +154,7 @@ Built-in list (used until you change it with `xlx_admin_keys`, see below):
 | `[IMRS]` | `AUTOLINK_MODULE` (live) | |
 | `[JSON]` | | `ENABLE`, `BIND_IP`, `APIKEY` (never shown, only "set" / "not set") |
 | `[Gain]` | the four gains (live) | |
-| `[Files]` | | all paths |
+| `[Files]` | | all paths (can be allowed with `xlx_admin_keys`) |
 
 ## Editing the lists
 
@@ -210,6 +210,14 @@ modules *                 ← module letters such as BCD, or * for all
 Callsigns have 7 characters at most, with `*` only at the end (xlxd compares 7 characters
 and turns the 8th into a module). Every list can be made read-only with `xlx_admin_keys`.
 
+Each list is the file named in `xlxd.ini` (`WHITELIST_PATH`, `BLACKLIST_PATH`,
+`INTERLINK_PATH`, `TERMINAL_PATH`, default `/xlxd/xlxd.<list>`), shown on its screen. For
+safety the file must be directly in `/xlxd/` and be a regular file (not a link): a path
+elsewhere is refused when it is typed in the bot, and the root helper checks it again
+before writing. A file that does not exist yet is created by the first entry added. After
+changing one of these paths, xlxd reads the new file only after a restart, while the Lists
+menu already edits it.
+
 ## Choosing the editable keys
 
 Which keys and lists can be changed from Telegram is kept in `/etc/xlx_admin_bot.keys`,
@@ -237,8 +245,10 @@ section (`SYSTEM.REBOOT`, `SYSTEM.APT_UPDATE`, `SYSTEM.APT_UPGRADE`), all allowe
 default.
 
 Type a number to switch that key between ✏️ editable and 🔒 locked (changes are marked
-`*`), `s` to review and save, Enter to quit. ⛔ keys (`JSON.APIKEY` and the `[Files]`
-paths) can never be made editable. The bot and the root helper read the file every time,
+`*`), `s` to review and save, Enter to quit. ⛔ `JSON.APIKEY` can never be made editable.
+The `[Files]` paths are 🔒 locked by default and can be allowed here; before a path is
+changed, the bot says what else depends on it (`PIDFile=` in `xlxd.service`, the XML file
+read by XLX Status, the monitor bot and dashboards). The bot and the root helper read the file every time,
 so no restart is needed.
 
 The same can be done without the menu:
@@ -456,6 +466,9 @@ systemctl daemon-reload
 systemctl enable --now xlx_admin_reboot.path
 systemctl restart xlx_admin_bot
 ```
+
+**To 0.7.4 ([Files] paths can be allowed, lists follow xlxd.ini)**: `git pull` and
+restart the bot; the paths stay locked until you allow them with `xlx_admin_keys`.
 
 **From 0.7.0 to 0.7.1 (xlx_admin_check)**: after the pull, install the command and run it:
 

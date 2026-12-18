@@ -63,7 +63,7 @@ import xlx_ini  # noqa: E402
 import xlx_lists  # noqa: E402
 import xlx_apt  # noqa: E402
 
-VERSION = "0.7.2"
+VERSION = "0.7.4"
 
 log = logging.getLogger("xlx_admin_bot")
 
@@ -1325,6 +1325,8 @@ class AdminBot:
         if key.id == "REFLECTOR.CALLSIGN":
             lines.append("The new callsign is used after the restart, also "
                          "by peers, dashboards and the monitor bot.")
+        if key.id in xlx_ini.PATH_NOTES:
+            lines.append("\u2757 " + esc(xlx_ini.PATH_NOTES[key.id]))
         lines.append("A backup is made first. This button expires in "
                      "{:.0f} s.".format(self.cfg.confirm_timeout))
         nonce = secrets.token_hex(8)
@@ -1562,13 +1564,26 @@ class AdminBot:
 
     def load_list(self, name: str):
         """(ListFile, None) or (None, error text)."""
-        path = xlx_lists.path_of(name, self.cfg.lists_dir)
         try:
-            return xlx_lists.ListFile.load(name, self.cfg.lists_dir), None
+            path = xlx_lists.path_of(name, self.cfg.lists_dir,
+                                     self.cfg.ini_path)
+        except xlx_lists.ListError as exc:
+            return None, str(exc)
+        try:
+            return xlx_lists.ListFile.load(name, self.cfg.lists_dir,
+                                           self.cfg.ini_path), None
         except PermissionError:
             return None, "Cannot read {} (permission denied).".format(path)
         except OSError as exc:
             return None, "Cannot read {}: {}".format(path, exc)
+
+    def list_path(self, name: str) -> str:
+        """Path shown on the list screens (from xlxd.ini)."""
+        try:
+            return xlx_lists.path_of(name, self.cfg.lists_dir,
+                                     self.cfg.ini_path)
+        except xlx_lists.ListError:
+            return "(path not allowed, see below)"
 
     @staticmethod
     def list_crumbs(name: str, leaf: str = "") -> List[str]:
@@ -1646,8 +1661,7 @@ class AdminBot:
         ldef = xlx_lists.LISTS[name]
         lf, err = self.load_list(name)
         lines = [self.header(self.list_crumbs(name)), esc(ldef.help),
-                 "<code>{}</code>".format(esc(xlx_lists.path_of(
-                     name, self.cfg.lists_dir)))]
+                 "<code>{}</code>".format(esc(self.list_path(name)))]
         if err:
             self.show(chat_id, message_id, "\n".join(lines + [esc(err)]),
                       self.back_row("m:lists"))
@@ -1656,7 +1670,10 @@ class AdminBot:
         pages = max(1, (total + self.LIST_PAGE - 1) // self.LIST_PAGE)
         page = max(0, min(page, pages - 1))
         lines.append("")
-        if not total:
+        if lf.missing:
+            lines.append("<i>(the file does not exist yet; the first entry "
+                         "added creates it)</i>")
+        elif not total:
             lines.append("<i>(no entries)</i>")
         start = page * self.LIST_PAGE
         for i, e in enumerate(lf.entries[start:start + self.LIST_PAGE],
@@ -1693,8 +1710,7 @@ class AdminBot:
         ldef = xlx_lists.LISTS[name]
         lf, err = self.load_list(name)
         lines = [self.header(self.list_crumbs(name)), esc(ldef.help),
-                 "<code>{}</code>".format(esc(xlx_lists.path_of(
-                     name, self.cfg.lists_dir))), ""]
+                 "<code>{}</code>".format(esc(self.list_path(name))), ""]
         if err:
             self.show(chat_id, message_id, "\n".join(lines + [esc(err)]),
                       self.back_row("m:lists"))
@@ -2057,7 +2073,10 @@ class AdminBot:
         self.add_watch(ReloadWatch(
             p.chat_id, time.time() - 1,
             time.monotonic() + max(3 * ldef.reload, 60),
-            "the " + ldef.title.lower(), ldef.log_re,
+            "the " + ldef.title.lower(),
+            ldef.log_re if name == "terminal" else
+            r"Gatekeeper loaded (\d+) lines from \S*" +
+            re.escape(os.path.basename(self.list_path(name))),
             r"Gatekeeper: .*(skipping|invalid)" if name == "interlink"
             else "", "new options in use" if name == "terminal"
             else "new list in use"))

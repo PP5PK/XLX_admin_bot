@@ -8,7 +8,7 @@ of editable keys) and by xlx_admin_keys.py (which edits that list).
 Which keys can be changed from Telegram is a policy, kept outside the code in
 POLICY_PATH (/etc/xlx_admin_bot.keys, one SECTION.KEY per line, owned by
 root). Without that file the "editable" flags of KEYS below are used. Keys in
-HARD_LOCKED can never be made editable.
+HARD_LOCKED (the JSON API key) can never be made editable.
 
 The key table, the validation rules and the parsing follow src/cconfig.cpp
 of xlxd 2.7.2:
@@ -134,15 +134,25 @@ KEYS: List[Key] = [
         help="dB trim of audio arriving from NXDN peers."),
     Key("Gain", "DMR_TO_NXDN", FLOAT, True, "-3", -90, 90, editable=True,
         help="dB trim of audio sent to NXDN peers."),
-    Key("Files", "PID_PATH", PATH, False, "/var/log/xlxd.pid"),
-    Key("Files", "WHITELIST_PATH", PATH, False, "/xlxd/xlxd.whitelist"),
-    Key("Files", "BLACKLIST_PATH", PATH, False, "/xlxd/xlxd.blacklist"),
-    Key("Files", "INTERLINK_PATH", PATH, False, "/xlxd/xlxd.interlink"),
-    Key("Files", "TERMINAL_PATH", PATH, False, "/xlxd/xlxd.terminal"),
-    Key("Files", "XML_PATH", PATH, False, "/var/log/xlxd.xml"),
-    Key("Files", "DMRIDDB_PATH", PATH, False, "/xlxd/dmrid.dat"),
-    Key("Files", "YSFNODEDB_PATH", PATH, False, "/xlxd/ysfnode.dat"),
-    Key("Files", "NXDNIDDB_PATH", PATH, False, "/xlxd/nxdn.csv"),
+    # [Files]: read-only by default, can be allowed with xlx_admin_keys
+    Key("Files", "PID_PATH", PATH, False, "/var/log/xlxd.pid",
+        help="PID file. Must match PIDFile= in xlxd.service."),
+    Key("Files", "WHITELIST_PATH", PATH, False, "/xlxd/xlxd.whitelist",
+        help="Whitelist file read by xlxd."),
+    Key("Files", "BLACKLIST_PATH", PATH, False, "/xlxd/xlxd.blacklist",
+        help="Blacklist file read by xlxd."),
+    Key("Files", "INTERLINK_PATH", PATH, False, "/xlxd/xlxd.interlink",
+        help="Interlink file read by xlxd."),
+    Key("Files", "TERMINAL_PATH", PATH, False, "/xlxd/xlxd.terminal",
+        help="G3 terminal options file read by xlxd."),
+    Key("Files", "XML_PATH", PATH, False, "/var/log/xlxd.xml",
+        help="Status file written by xlxd, read by dashboards and bots."),
+    Key("Files", "DMRIDDB_PATH", PATH, False, "/xlxd/dmrid.dat",
+        help="DMR id database."),
+    Key("Files", "YSFNODEDB_PATH", PATH, False, "/xlxd/ysfnode.dat",
+        help="YSF node database."),
+    Key("Files", "NXDNIDDB_PATH", PATH, False, "/xlxd/nxdn.csv",
+        help="NXDN id database."),
 ]
 
 KEY_BY_ID: Dict[str, Key] = {k.id: k for k in KEYS}
@@ -175,8 +185,37 @@ POLICY_BY_ID: Dict[str, Key] = {k.id: k for k in POLICY_KEYS}
 NO_DEFAULT = {"REFLECTOR.CALLSIGN"}
 
 # Never editable from Telegram, whatever POLICY_PATH says: the JSON key is a
-# secret, and a wrong path makes xlxd read or write somewhere unexpected.
-HARD_LOCKED = {"JSON.APIKEY"} | {k.id for k in KEYS if k.section == "Files"}
+# secret. (The [Files] paths are read-only by default but can be allowed.)
+HARD_LOCKED = {"JSON.APIKEY"}
+
+# What else depends on a path, shown before it is changed
+PATH_NOTES = {
+    "FILES.PID_PATH": "xlxd.service has PIDFile=/var/log/xlxd.pid: change it "
+                      "there too, or systemd loses track of xlxd.",
+    "FILES.XML_PATH": "XLX Status and the monitor bot read the XML file "
+                      "(XLX_XML_PATH in the bot's .env), and so do the "
+                      "dashboards: change them too.",
+}
+LIST_PATH_KEYS = {"FILES.{}_PATH".format(n)
+                  for n in ("WHITELIST", "BLACKLIST", "INTERLINK", "TERMINAL")}
+for _id in LIST_PATH_KEYS:
+    PATH_NOTES[_id] = (
+        "The Lists menu edits the file named here right away; xlxd reads it "
+        "only after the restart. A file that does not exist yet is created "
+        "by the first entry added.")
+
+LISTS_FOLDER = "/xlxd"
+
+
+def check_list_path(path: str) -> str:
+    """List files must be directly in /xlxd (the root helper writes them):
+    returns an error text, or "" when the path is fine."""
+    folder, name = path.rsplit("/", 1) if "/" in path else ("", path)
+    if folder != LISTS_FOLDER or \
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        return "a file directly in {}/, e.g. {}/xlxd.whitelist".format(
+            LISTS_FOLDER, LISTS_FOLDER)
+    return ""
 
 
 # --------------------------------------------------------------------------
@@ -257,8 +296,8 @@ def render_policy(ids: set) -> str:
     """Policy file text, in the order of KEYS, grouped by section."""
     out = ["# xlx_admin_bot: keys of /xlxd/xlxd.ini and lists of /xlxd that can",
            "# be changed from Telegram. Edit with xlx_admin_keys.",
-           "# KEY = editable, -KEY = read-only. JSON.APIKEY and the [Files]",
-           "# paths can never be made editable.",
+           "# KEY = editable, -KEY = read-only. JSON.APIKEY can never be",
+           "# made editable.",
            POLICY_FORMAT]
     section = None
     for k in POLICY_KEYS:
@@ -360,8 +399,13 @@ def validate(key: Key, text: str, for_edit: bool = False) -> Tuple[bool, str]:
             return False, "a callsign of 3 to 7 letters and digits, or empty"
         return True, call
     if key.kind == PATH:
-        if not text.startswith("/") or re.search(r"[#;\s]", text):
-            return False, "a full path, starting with /"
+        if not text.startswith("/") or re.search(r"[#;\s]", text) or \
+                "/../" in text + "/" or text.endswith("/"):
+            return False, "a full path to a file, starting with /"
+        if key.id in LIST_PATH_KEYS and for_edit:
+            err = check_list_path(text)
+            if err:
+                return False, err
         return True, text
     if key.kind == APIKEY:
         return False, "the API key cannot be set from here"
@@ -375,6 +419,8 @@ def describe_range(key: Key) -> str:
         return "{:g} to {:g}".format(key.vmin, key.vmax)
     if key.kind == HZ:
         return "frequency in Hz, exactly 9 digits, e.g. 438500000"
+    if key.id in LIST_PATH_KEYS:
+        return "file directly in {}/".format(LISTS_FOLDER)
     return {
         MODULE: "module letter A to Z",
         IP: "IPv4 address",

@@ -22,13 +22,14 @@ import stat
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import xlx_lists  # noqa: E402
+
 CLONE = "/opt/xlx_admin_bot"
 ENV_FILE = "/etc/xlx_admin_bot.env"
 UNIT_DIR = "/etc/systemd/system"
 BOT_USER = "xlxadmin"
 INI = "/xlxd/xlxd.ini"
-LISTS = ["/xlxd/xlxd.whitelist", "/xlxd/xlxd.blacklist",
-         "/xlxd/xlxd.interlink", "/xlxd/xlxd.terminal"]
 BACKUPS = "/var/backups/xlx_admin_bot"
 AUDIT_LOG = "/var/log/xlx_admin_bot.log"
 POLICY = "/etc/xlx_admin_bot.keys"
@@ -337,7 +338,13 @@ def check_xlxd_files(r):
     r.section("xlxd files")
     check_mode(r, INI, "root", BOT_USER, 0o640,
                "chgrp {u} {p} && chmod 640 {p}".format(u=BOT_USER, p=INI))
-    for path in LISTS:
+    for name in xlx_lists.ORDER:
+        try:
+            path = xlx_lists.path_of(name)
+        except xlx_lists.ListError as exc:
+            r.bad(str(exc), "set {}_PATH back to /xlxd/xlxd.{} in {}".format(
+                name.upper(), name, INI))
+            continue
         try:
             st = os.stat(path)
             if not st.st_mode & 0o004 and not (

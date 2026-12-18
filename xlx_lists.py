@@ -23,6 +23,7 @@ Edits keep every comment and every other line as it is.
 Only the Python standard library is used.
 """
 
+import os
 import re
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
@@ -95,8 +96,24 @@ TERMINAL_OPTIONS = {
 }
 
 
-def path_of(name: str, folder: str = LISTS_DIR) -> str:
-    return "{}/{}".format(folder.rstrip("/"), LISTS[name].filename)
+def path_of(name: str, folder: str = LISTS_DIR,
+            ini_path: str = xlx_ini.INI_PATH) -> str:
+    """The file xlxd reads for a list: [Files] <NAME>_PATH of xlxd.ini (or
+    its default /xlxd/xlxd.<name>), which must be directly in /xlxd.
+    folder stands for /xlxd (tests). Raises ListError for another place."""
+    configured = "{}/{}".format(xlx_ini.LISTS_FOLDER, LISTS[name].filename)
+    try:
+        ini = xlx_ini.IniFile.load(ini_path)
+        configured = ini.effective(
+            xlx_ini.KEY_BY_ID["FILES.{}_PATH".format(name.upper())])
+    except OSError:
+        pass
+    err = xlx_ini.check_list_path(configured)
+    if err:
+        raise ListError("{} in xlxd.ini is {}; the bot only edits lists "
+                        "that are {}".format(name.upper() + "_PATH",
+                                             configured, err))
+    return os.path.join(folder, configured.rsplit("/", 1)[1])
 
 
 class ListError(Exception):
@@ -237,6 +254,7 @@ class ListFile:
         if name not in LISTS:
             raise ListError("unknown list")
         self.name = name
+        self.missing = False
         self.text = text
         self.lines = text.split("\n")
         self.entries: List[Entry] = []
@@ -246,9 +264,17 @@ class ListFile:
                 self.entries.append(Entry(i, t))
 
     @classmethod
-    def load(cls, name: str, folder: str = LISTS_DIR) -> "ListFile":
-        with open(path_of(name, folder), "rb") as fh:
-            return cls(name, fh.read().decode("utf-8", errors="replace"))
+    def load(cls, name: str, folder: str = LISTS_DIR,
+             ini_path: str = xlx_ini.INI_PATH) -> "ListFile":
+        """A file that does not exist yet loads as an empty list
+        (missing=True); the first entry added creates it."""
+        try:
+            with open(path_of(name, folder, ini_path), "rb") as fh:
+                lf = cls(name, fh.read().decode("utf-8", errors="replace"))
+        except FileNotFoundError:
+            lf = cls(name, "")
+            lf.missing = True
+        return lf
 
     @property
     def digest(self) -> str:
