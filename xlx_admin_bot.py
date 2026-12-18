@@ -58,7 +58,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import xlx_ini  # noqa: E402
 import xlx_lists  # noqa: E402
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 
 log = logging.getLogger("xlx_admin_bot")
 
@@ -452,6 +452,9 @@ class ConsoleTelegram:
 #   l:s:<list>:<e|r>:<page>          pick the entry to edit / remove
 #   l:e:<list>:<n> / l:r:<list>:<n>  edit (typed) / remove entry n
 #   l:u:<list>                       undo the last change of a list
+#   l:o:terminal:<option>            type a terminal option value
+#   l:q:terminal:<option>:<value>    set a terminal option from a button
+#   l:x:terminal:<option>            remove a terminal option (default)
 #   y:<nonce> / n:<nonce>            confirm / cancel a pending action
 # A "Back" button to the parent is added to every static menu.
 MENUS: Dict[str, dict] = {
@@ -547,6 +550,7 @@ class AwaitInput:
     list_name: str = ""
     index: int = -1
     expected: str = ""
+    option: str = ""        # terminal option (address, modules)
 
     @property
     def back(self) -> str:
@@ -1077,6 +1081,12 @@ class AdminBot:
 
     def on_typed_value(self, user: dict, chat_id: int, w: AwaitInput,
                        text: str) -> None:
+        if w.option:
+            self.tg.edit(w.chat_id, w.message_id,
+                         "{} Value received.".format(EDIT))
+            self.preview_list_change(user, chat_id, None, w.list_name, "set",
+                                     text, option=w.option)
+            return
         if w.list_name:
             self.tg.edit(w.chat_id, w.message_id,
                          "{} Entry received.".format(EDIT))
@@ -1252,7 +1262,7 @@ class AdminBot:
         request = {"id": req_id, "user": user.get("id"), "op": data["op"],
                    "base": data["base"]}
         for name in ("section", "key", "value", "backup", "list", "index",
-                     "expected"):
+                     "expected", "option"):
             if name in data:
                 request[name] = data[name]
         done = self.back_row(p.back)
@@ -1417,6 +1427,23 @@ class AdminBot:
             except (IndexError, ValueError):
                 return default
 
+        option = parts[2] if len(parts) > 2 else ""
+        if name == "terminal" and op in ("o", "q", "x"):
+            if option not in xlx_lists.TERMINAL_OPTIONS:
+                self.show_terminal(chat_id, message_id)
+            elif op == "o":
+                self.ask_option_value(user, chat_id, message_id, option)
+            elif op == "q":
+                self.preview_list_change(
+                    user, chat_id, message_id, name, "set",
+                    parts[3] if len(parts) > 3 else "", option=option)
+            else:
+                self.preview_list_change(user, chat_id, message_id, name,
+                                         "unset", option=option)
+            return
+        if name == "terminal" and op in ("v", "a", "s", "e", "r"):
+            self.show_terminal(chat_id, message_id)
+            return
         if op == "v":
             self.show_list(chat_id, message_id, name, num(2))
         elif op == "a":
@@ -1491,6 +1518,80 @@ class AdminBot:
                               refresh="l:v:{}:{}".format(name, page))
         self.show(chat_id, message_id, "\n".join(lines), rows)
 
+    def show_terminal(self, chat_id: int,
+                      message_id: Optional[int]) -> None:
+        """xlxd.terminal: two fixed options, edited by value only."""
+        name = "terminal"
+        ldef = xlx_lists.LISTS[name]
+        lf, err = self.load_list(name)
+        lines = [self.header(self.list_crumbs(name)), esc(ldef.help),
+                 "<code>{}</code>".format(esc(xlx_lists.path_of(
+                     name, self.cfg.lists_dir))), ""]
+        if err:
+            self.show(chat_id, message_id, "\n".join(lines + [esc(err)]),
+                      self.back_row("m:lists"))
+            return
+        editable = self.list_editable(name)
+        rows = []
+        for option, (title, desc, default) in \
+                xlx_lists.TERMINAL_OPTIONS.items():
+            value = lf.option_value(option)
+            if value is None:
+                lines.append("<b>{}</b>: <i>{}</i>".format(
+                    title, esc(default)))
+            else:
+                lines.append("<b>{}</b>: <code>{}</code>".format(
+                    title, esc(value)))
+            if len(lf.option_lines(option)) > 1:
+                lines.append("    \u26A0\ufe0f {} lines, xlxd uses the last; "
+                             "saving keeps one".format(
+                                 len(lf.option_lines(option))))
+            if editable:
+                row = [("{} {}".format(EDIT, title),
+                        "l:o:{}:{}".format(name, option))]
+                if value is not None:
+                    row.append(("\u2796 Remove {}".format(option),
+                                "l:x:{}:{}".format(name, option)))
+                rows.append(row)
+        lines.append("\nApplies within {} s, no restart.".format(
+            ldef.reload))
+        if editable:
+            rows.append([("\u21A9\ufe0f Undo last change", "l:u:" + name)])
+        else:
+            lines.append("{} Read-only from Telegram, see xlx_admin_keys on "
+                         "the server.".format(LOCK))
+        rows += self.back_row("m:lists", refresh="l:v:{}:0".format(name))
+        self.show(chat_id, message_id, "\n".join(lines), rows)
+
+    def ask_option_value(self, user: dict, chat_id: int,
+                         message_id: Optional[int], option: str) -> None:
+        name = "terminal"
+        if not self.list_editable(name):
+            self.show_terminal(chat_id, message_id)
+            return
+        title, desc, default = xlx_lists.TERMINAL_OPTIONS[option]
+        lf, err = self.load_list(name)
+        current = lf.option_value(option) if lf else None
+        self.awaiting[user["id"]] = AwaitInput(
+            chat_id, message_id, time.monotonic() + self.cfg.input_timeout,
+            list_name=name, option=option)
+        lines = [self.header(self.list_crumbs(name, title)),
+                 "Now: {}".format("<code>{}</code>".format(esc(current))
+                                  if current else "<i>{}</i>".format(
+                                      esc(default))),
+                 "{} Send only the new value as a message: {}.".format(
+                     EDIT, esc(desc)),
+                 "The line is written as <code>{} &lt;value&gt;</code>."
+                 .format(option),
+                 "Waiting {:.0f} s. /cancel to stop.".format(
+                     self.cfg.input_timeout)]
+        rows = []
+        if option == "modules":
+            rows.append([("* (all modules)",
+                          "l:q:{}:modules:*".format(name))])
+        rows.append([("Cancel", "l:v:{}:0".format(name))])
+        self.show(chat_id, message_id, "\n".join(lines), rows)
+
     def pick_entry(self, chat_id: int, message_id: Optional[int], name: str,
                    mode: str, page: int = 0) -> None:
         lf, err = self.load_list(name)
@@ -1551,11 +1652,14 @@ class AdminBot:
     def preview_list_change(self, user: dict, chat_id: int,
                             message_id: Optional[int], name: str, op: str,
                             value: str = "", index: int = -1,
-                            expected: Optional[str] = None) -> None:
+                            expected: Optional[str] = None,
+                            option: str = "") -> None:
         ldef = xlx_lists.LISTS[name]
         back = "l:v:{}:0".format(name)
-        verb = {"add": "Add", "edit": "Edit", "remove": "Remove"}[op]
-        crumbs = self.list_crumbs(name, verb)
+        verb = {"add": "Add", "edit": "Edit", "remove": "Remove",
+                "set": "Set", "unset": "Remove"}[op]
+        crumbs = self.list_crumbs(name, "{} {}".format(verb, option)
+                                  if option else verb)
         if not self.list_editable(name):
             self.show(chat_id, message_id, "{}\n{} The {} is read-only from "
                       "Telegram.".format(self.header(crumbs), LOCK,
@@ -1571,10 +1675,13 @@ class AdminBot:
             expected = lf.entries[index].text
         try:
             _text, removed, added = xlx_lists.plan(lf, op, value, index,
-                                                   expected)
+                                                   expected, option)
         except xlx_lists.ListError as exc:
             rows = []
-            if op in ("add", "edit"):
+            if option:
+                rows.append([("{} Type again".format(EDIT),
+                              "l:o:{}:{}".format(name, option))])
+            elif op in ("add", "edit"):
                 rows.append([("{} Type again".format(EDIT),
                               "l:{}:{}{}".format(
                                   "a" if op == "add" else "e", name,
@@ -1583,16 +1690,26 @@ class AdminBot:
                 self.header(crumbs), esc(exc)), rows + self.back_row(back))
             return
         diff = ["- " + r for r in removed] + ["+ " + a for a in added]
+        if option:
+            question = "{} the {} option?".format(verb, option) \
+                if op == "unset" else "Set {} to {}?".format(
+                    option, added[0].split(" ", 1)[1])
+        else:
+            question = "{} {} the {}?".format(
+                verb, "entry {} of".format(index + 1) if op != "add"
+                else "to", ldef.title.lower())
         lines = [self.header(crumbs),
-                 "\u26A0\ufe0f <b>{} {} the {}?</b>".format(
-                     verb, "entry {} of".format(index + 1)
-                     if op != "add" else "to", ldef.title.lower()),
+                 "\u26A0\ufe0f <b>{}</b>".format(esc(question)),
                  "<pre>{}</pre>".format(esc("\n".join(diff)))]
         for w in xlx_lists.warnings(name, lf, removed, added):
             lines.append("\u2757 " + esc(w))
-        lines.append("xlxd re-reads the list within {} s, no restart. A "
+        if op == "unset":
+            lines.append("Without the line xlxd uses: {}.".format(
+                esc(xlx_lists.TERMINAL_OPTIONS[option][2])))
+        lines.append("xlxd re-reads the {} within {} s, no restart. A "
                      "backup is made first. This button expires in {:.0f} s."
-                     .format(ldef.reload, self.cfg.confirm_timeout))
+                     .format("file" if option else "list", ldef.reload,
+                             self.cfg.confirm_timeout))
         nonce = secrets.token_hex(8)
         mid = self.show(chat_id, message_id, "\n".join(lines),
                         [[("\u2705 Confirm", "y:" + nonce),
@@ -1605,6 +1722,13 @@ class AdminBot:
                     name, op, "; ".join(diff))}
         if op in ("add", "edit"):
             data["value"] = added[0]
+        if option:
+            data["option"] = option
+            if op == "set":
+                data["value"] = added[0].split(" ", 1)[1]
+            if op == "unset":
+                data["summary"] += " (default: {})".format(
+                    xlx_lists.TERMINAL_OPTIONS[option][2])
         if op in ("edit", "remove"):
             data["index"] = index
             data["expected"] = expected
@@ -1697,7 +1821,8 @@ class AdminBot:
             time.monotonic() + max(3 * ldef.reload, 60),
             "the " + ldef.title.lower(), ldef.log_re,
             r"Gatekeeper: .*(skipping|invalid)" if name == "interlink"
-            else "", "new list in use"))
+            else "", "new options in use" if name == "terminal"
+            else "new list in use"))
         self.tg.edit(p.chat_id, p.message_id, "\n".join(lines),
                      self.back_row(p.back))
         self.audit.write(p.user, "list_result", "ok", "{} backup={}".format(

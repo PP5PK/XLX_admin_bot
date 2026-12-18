@@ -75,11 +75,22 @@ LISTS = {
         r"Gatekeeper loaded (\d+) lines from \S*xlxd\.interlink"),
     "terminal": ListDef(
         "terminal", "Terminal", "\U0001F4DF",
-        "G3 terminal mode options (Icom terminal / access point).",
+        "G3 terminal mode options (Icom terminal / access point): two fixed "
+        "options, address and modules.",
         "address IP | modules LETTERS or *", 10,
         r"G3 handler loaded (\d+) options"),
 }
 ORDER = ["whitelist", "blacklist", "interlink", "terminal"]
+
+# xlxd.terminal is not a list of entries but two options, each on its own
+# line, "address <IPv4>" and "modules <letters or *>" (cg3protocol.cpp).
+# Without the line xlxd uses the default below.
+TERMINAL_OPTIONS = {
+    "address": ("Address", "IP the terminal route responder answers with",
+                "not set: the address the request was sent to"),
+    "modules": ("Modules", "module letters, e.g. BCD, or * for all",
+                "* (all modules)"),
+}
 
 
 def path_of(name: str, folder: str = LISTS_DIR) -> str:
@@ -296,6 +307,59 @@ class ListFile:
         lines[e.line] = line
         return self._render(lines), line
 
+    # ---- terminal options --------------------------------------------
+
+    def option_lines(self, option: str) -> List[Entry]:
+        return [e for e in self.entries
+                if TOKEN_SPLIT.split(e.text)[0].lower() == option]
+
+    def option_value(self, option: str) -> Optional[str]:
+        """Value xlxd uses (the last line wins), None = not set."""
+        lines = self.option_lines(option)
+        if not lines:
+            return None
+        tokens = TOKEN_SPLIT.split(lines[-1].text)
+        return tokens[1] if len(tokens) > 1 else None
+
+    def with_option(self, option: str, value: str) -> Tuple[str, str]:
+        """Sets an option: replaces its line (and drops duplicates), or adds
+        it after its commented example, or at the end (address first)."""
+        line = normalize(self.name, "{} {}".format(option, value))
+        if self.option_value(option) == line.split(" ", 1)[1] and \
+                len(self.option_lines(option)) == 1:
+            raise ListError("{} is already {}".format(option,
+                                                      line.split(" ", 1)[1]))
+        lines = list(self.lines)
+        current = self.option_lines(option)
+        if current:
+            lines[current[0].line] = line
+            for e in sorted(current[1:], key=lambda e: -e.line):
+                del lines[e.line]
+            return self._render(lines), line
+        # the commented example ("#address 193.1.2.3"), not the help text
+        examples = [i for i, raw in enumerate(lines)
+                    if re.match(r"^\s*#{}\s+\S+\s*$".format(option), raw)]
+        example = examples[-1] if examples else None
+        if example is not None:
+            lines.insert(example + 1, line)
+            return self._render(lines), line
+        while lines and lines[-1].strip() == "":
+            lines.pop()
+        other = self.option_lines("address")
+        if option == "address" and self.option_lines("modules"):
+            lines.insert(self.option_lines("modules")[0].line, line)
+        elif option == "modules" and other:
+            lines.insert(other[-1].line + 1, line)
+        else:
+            lines.append(line)
+        return self._render(lines + [""]), line
+
+    def without_option(self, option: str) -> str:
+        lines = list(self.lines)
+        for e in sorted(self.option_lines(option), key=lambda e: -e.line):
+            del lines[e.line]
+        return self._render(lines)
+
     def with_removed(self, index: int,
                      expected: Optional[str] = None) -> Tuple[str, str]:
         e = self._entry(index, expected)
@@ -305,8 +369,23 @@ class ListFile:
 
 
 def plan(lf: ListFile, op: str, value: str = "", index: int = -1,
-         expected: Optional[str] = None) -> Tuple[str, List[str], List[str]]:
-    """(new text, removed entries, added entries). Raises ListError."""
+         expected: Optional[str] = None,
+         option: str = "") -> Tuple[str, List[str], List[str]]:
+    """(new text, removed entries, added entries). Raises ListError.
+    Terminal: op "set" / "unset" with option address|modules (value = the
+    value only, the option name is added here)."""
+    if op in ("set", "unset"):
+        if lf.name != "terminal" or option not in TERMINAL_OPTIONS:
+            raise ListError("unknown option")
+        old = lf.option_lines(option)
+        if op == "set":
+            text, line = lf.with_option(option, value)
+            return text, [e.text for e in old], [line]
+        if not old:
+            raise ListError("{} is not set".format(option))
+        return lf.without_option(option), [e.text for e in old], []
+    if lf.name == "terminal":
+        raise ListError("the terminal options are set one by one")
     if op == "add":
         text, line = lf.with_added(value)
         return text, [], [line]

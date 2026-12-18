@@ -85,8 +85,9 @@ Built-in list (used until you change it with `xlx_admin_keys`, see below):
 
 ## Editing the lists
 
-**Lists** opens the four files xlxd reads from `/xlxd`. Each one shows its entries,
-numbered (15 per page), with **Add**, **Edit**, **Remove** and **Undo last change**:
+**Lists** opens the four files xlxd reads from `/xlxd`. The whitelist, blacklist and
+interlink show their entries, numbered (15 per page), with **Add**, **Edit**, **Remove**
+and **Undo last change**:
 
 - **Add** and **Edit** ask you to type the entry as a message, in the list's format;
   **Edit** and **Remove** first show the entries as buttons to pick one;
@@ -110,7 +111,21 @@ numbered (15 per page), with **Add**, **Edit**, **Remove** and **Undo last chang
 | | `YSFnnnnn host[:port] M` (default port 42000) | `YSF12345 ysf.example.com:42000 B` |
 | | `NXnnnnn host:port M`, `P25nnnnn host:port M` | `NX10200 nxdn.example.com:41400 B` |
 | | `REFnnn` / `XRFnnn` / `DCSnnn host[:port] LR` (local + remote module) | `REF001 ref001.example.com EA` |
-| Terminal | `address IP`, `modules LETTERS` or `modules *` | `address 193.1.2.3`, `modules BCD` |
+
+**Terminal** is not a list but two fixed options, each on its own line. The screen shows
+**Address** and **Modules** with the value in use (or xlxd's default when the line is
+missing), and per option **✏️ Edit** and **➖ Remove**, plus **Undo last change**. Only the
+value is asked; the bot writes the option name:
+
+```
+address 94.141.97.97      ← Address: an IPv4 address (default: none, the address
+                            the request was sent to)
+modules *                 ← Modules: letters such as BCD, or * for all (default *,
+                            also a button)
+```
+
+A new option goes right after its commented example (`#address 193.1.2.3`), and a
+duplicate line is dropped when the option is saved (xlxd uses the last one).
 
 Callsigns have 7 characters at most, with `*` only at the end (xlxd compares 7 characters
 and turns the 8th into a module). Every list can be made read-only with `xlx_admin_keys`.
@@ -178,7 +193,8 @@ binary built with a changed `main.h` uses its own.
   `systemctl restart xlxd.service`. The command is fixed in the unit and the content of
   the file is never read, so the bot cannot ask root for anything else.
 - **xlxd.ini and lists without root**: the bot only asks for an operation (`set`,
-  `default`, `undo`, `list_add`, `list_edit`, `list_remove`, `list_undo`) in
+  `default`, `undo`, `list_add`, `list_edit`, `list_remove`, `list_set`, `list_unset`,
+  `list_undo`) in
   `/run/xlx_admin_bot/apply.request`. The root unit `xlx_admin_apply.path`
   starts `xlx_admin_apply.service`, which runs `xlx_admin_apply.py`. The helper takes no
   file content from the bot: it recomputes the new file itself, enforces the list of
@@ -327,6 +343,8 @@ systemctl restart xlx_admin_bot
 
 If a unit file changed in the update, copy it again and run `systemctl daemon-reload`
 before the restart. New settings are documented in `xlx_admin_bot.env.example`.
+
+**From 0.5.0 to 0.5.1 (terminal by value)**: `git pull` and restart the bot.
 
 **From 0.4 to 0.5 (lists)**: `git pull` and restart the bot; no new unit or command. The
 lists are editable by default, also with a policy file saved by 0.4; lock them with
